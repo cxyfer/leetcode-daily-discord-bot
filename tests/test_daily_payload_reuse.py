@@ -10,7 +10,16 @@ from discord.ext import commands
 
 from bot.api_client import ApiProcessingError, OjApiClient
 from bot.utils import ui_helpers
-from bot.utils.ui_helpers import get_daily_payload, send_daily_challenge
+from bot.utils.ui_helpers import (
+    _get_daily_problems,
+    _get_primary_daily_problem,
+    create_problems_overview_embed,
+    create_problems_overview_view,
+    get_daily_payload,
+    is_embed_within_limits,
+    send_api_error,
+    send_daily_challenge,
+)
 
 
 def _daily_problem(date: str = "2026-06-03") -> dict:
@@ -190,7 +199,7 @@ async def test_get_daily_payload_ignores_completed_failed_in_flight_task(monkeyp
     with pytest.raises(ApiProcessingError):
         await failed_task
 
-    bot._daily_payload_in_flight = {("com", "2026-06-03"): failed_task}
+    bot._daily_payload_in_flight = {("domain:com", "2026-06-03"): failed_task}
 
     payload = await get_daily_payload(bot, "com", "2026-06-03")
 
@@ -220,14 +229,14 @@ async def test_get_daily_payload_prunes_expired_cache_entries(monkeypatch):
         "history_problems": [],
         "resolved_date": "2026-06-01",
     }
-    bot._daily_payload_cache = {("com", "2026-06-01"): (0.0, old_payload)}
+    bot._daily_payload_cache = {("domain:com", "2026-06-01"): (0.0, old_payload)}
     monkeypatch.setattr(ui_helpers, "generate_history_dates", lambda anchor_date: [])
     monkeypatch.setattr(ui_helpers.time, "monotonic", lambda: 61.0)
 
     await get_daily_payload(bot, "com", "2026-06-03")
 
-    assert ("com", "2026-06-01") not in bot._daily_payload_cache
-    assert ("com", "2026-06-03") in bot._daily_payload_cache
+    assert ("domain:com", "2026-06-01") not in bot._daily_payload_cache
+    assert ("domain:com", "2026-06-03") in bot._daily_payload_cache
 
 
 @pytest.mark.asyncio
@@ -323,3 +332,218 @@ async def test_get_daily_payload_shields_shared_fetch_from_waiter_cancellation(m
 
     assert payload["challenge_info"]["id"] == "1"
     assert calls == 1
+
+
+def _extra_problem(problem_id: str, source: str = "codeforces", title: str | None = None) -> dict:
+    return {
+        "id": problem_id,
+        "source": source,
+        "slug": problem_id,
+        "title": title or f"Problem {problem_id}",
+        "difficulty": None,
+        "rating": 1500,
+        "tags": ["greedy"],
+        "link": f"https://codeforces.com/problemset/problem/{problem_id}",
+    }
+
+
+def _extra_response(source: str = "sheep", date: str = "2026-06-03", count: int = 2) -> dict:
+    return {
+        "date": date,
+        "source": source,
+        "problems": [_extra_problem(f"2000{chr(65 + i)}") for i in range(count)],
+    }
+
+
+def test_get_daily_problems_returns_shallow_copies_with_date_and_validates_shape():
+    original_a = _extra_problem("2000A")
+    original_b = _extra_problem("2000B")
+    response = {"date": "2026-06-03", "source": "sheep", "problems": [original_a, original_b]}
+
+    problems = _get_daily_problems(response)
+
+    assert problems is not None
+    assert [p["id"] for p in problems] == ["2000A", "2000B"]
+    assert all(p["date"] == "2026-06-03" for p in problems)
+    assert "date" not in original_a
+    assert "date" not in original_b
+    assert _get_primary_daily_problem(response) == problems[0]
+
+    assert _get_daily_problems(None) is None
+    assert _get_daily_problems({}) is None
+    assert _get_daily_problems({"problems": []}) is None
+    assert _get_daily_problems({"problems": "not-a-list"}) is None
+    assert _get_daily_problems({"problems": [original_a, "invalid"]}) is None
+    assert _get_primary_daily_problem({"problems": []}) is None
+
+
+@pytest.mark.asyncio
+async def test_get_daily_payload_isolates_cache_across_domains_and_sources(monkeypatch):
+    bot = _make_bot()
+    bot.api.get_daily = AsyncMock(side_effect=lambda domain, date=None: _daily_response(date or "2026-06-03", domain))
+    bot.api.get_daily_by_source = AsyncMock(
+        side_effect=lambda source, date=None: _extra_response(source, date or "2026-06-03", count=2)
+    )
+    monkeypatch.setattr(ui_helpers, "generate_history_dates", lambda anchor_date: [])
+
+    com_payload = await get_daily_payload(bot, "com", "2026-06-03")
+    cn_payload = await get_daily_payload(bot, "cn", "2026-06-03")
+    sheep_payload = await get_daily_payload(bot, source="sheep", date_str="2026-06-03")
+    z3f_payload = await get_daily_payload(bot, source="0x3f", date_str="2026-06-03")
+
+    # Repeated calls hit independent cached entries
+    assert await get_daily_payload(bot, "com", "2026-06-03") is com_payload
+    assert await get_daily_payload(bot, "cn", "2026-06-03") is cn_payload
+    assert await get_daily_payload(bot, source="sheep", date_str="2026-06-03") is sheep_payload
+    assert await get_daily_payload(bot, source="0x3f", date_str="2026-06-03") is z3f_payload
+
+    assert bot.api.get_daily.await_count == 2
+    assert bot.api.get_daily_by_source.await_count == 2
+    assert set(bot._daily_payload_cache.keys()) == {
+        ("domain:com", "2026-06-03"),
+        ("domain:cn", "2026-06-03"),
+        ("source:sheep", "2026-06-03"),
+        ("source:0x3f", "2026-06-03"),
+    }
+    assert com_payload["daily_source"] == "leetcode.com"
+    assert cn_payload["daily_source"] == "leetcode.cn"
+    assert sheep_payload["daily_source"] == "sheep"
+    assert len(sheep_payload["problems"]) == 2
+    assert z3f_payload["daily_source"] == "0x3f"
+
+
+@pytest.mark.asyncio
+async def test_get_daily_payload_additional_source_uses_utc8_fallback_and_skips_history(monkeypatch):
+    bot = _make_bot()
+    bot.api.get_daily = AsyncMock(
+        side_effect=lambda domain, date=None: {
+            "source": f"leetcode.{domain}",
+            "problems": [_daily_problem("2026-06-02") | {"date": None}],
+        }
+    )
+    bot.api.get_daily_by_source = AsyncMock(
+        return_value={
+            "source": "sheep",
+            "problems": [_extra_problem("2000A"), _extra_problem("2000B")],
+        }
+    )
+    fixed_utc = datetime(2026, 6, 2, 17, 0, 0, tzinfo=pytz.UTC)  # 2026-06-03 01:00 in Asia/Taipei
+    seen_tzs = []
+
+    def fake_now(tz=None):
+        seen_tzs.append(getattr(tz, "zone", str(tz)))
+        return fixed_utc.astimezone(tz) if tz is not None else fixed_utc
+
+    history_spy = AsyncMock(return_value=[])
+    monkeypatch.setattr(ui_helpers, "datetime", SimpleNamespace(now=fake_now))
+    monkeypatch.setattr(ui_helpers, "_fetch_daily_history", history_spy)
+
+    lc_payload = await get_daily_payload(bot, "com")
+    sheep_payload = await get_daily_payload(bot, source="sheep")
+
+    assert seen_tzs == ["UTC", "Asia/Taipei"]
+    assert lc_payload["resolved_date"] == "2026-06-02"
+    assert sheep_payload["resolved_date"] == "2026-06-03"
+    assert sheep_payload["history_problems"] == []
+    assert history_spy.await_count == 1  # Called for leetcode.com, skipped for sheep
+    bot.api.get_daily_by_source.assert_awaited_once_with("sheep", None)
+
+
+@pytest.mark.asyncio
+async def test_get_daily_payload_coalesces_concurrent_source_requests(monkeypatch):
+    bot = _make_bot()
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    async def fetch_source(source, date=None):
+        nonlocal calls
+        calls += 1
+        started.set()
+        await release.wait()
+        return _extra_response(source, date or "2026-06-03", count=3)
+
+    bot.api.get_daily_by_source = AsyncMock(side_effect=fetch_source)
+    history_spy = AsyncMock(return_value=[])
+    monkeypatch.setattr(ui_helpers, "_fetch_daily_history", history_spy)
+
+    first = asyncio.create_task(get_daily_payload(bot, source="sheep"))
+    await started.wait()
+    second = asyncio.create_task(get_daily_payload(bot, source="sheep"))
+    release.set()
+
+    first_payload, second_payload = await asyncio.gather(first, second)
+
+    assert first_payload is second_payload
+    assert len(first_payload["problems"]) == 3
+    assert calls == 1
+    assert history_spy.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_overview_safety_helpers_and_ingestion_required_error():
+    bot = _make_bot()
+    problems = [_extra_problem(f"2000{i}") for i in range(25)]
+
+    embed = create_problems_overview_embed(
+        problems,
+        "com",
+        source_label="Sheep",
+        footer_text="Sheep Daily | 2026-06-03",
+        bot=bot,
+        locale="en-US",
+    )
+    assert embed.footer.text == "Sheep Daily | 2026-06-03"
+    assert is_embed_within_limits(embed) is True
+
+    oversized_field_embed = discord.Embed(title="Too long")
+    oversized_field_embed.add_field(name="Field", value="x" * 1025)
+    assert is_embed_within_limits(oversized_field_embed) is False
+
+    oversized_total_embed = discord.Embed(title="Total")
+    for idx in range(7):
+        oversized_total_embed.add_field(name=f"F{idx}", value="x" * 900)
+    assert is_embed_within_limits(oversized_total_embed) is False
+
+    view_25 = create_problems_overview_view(problems, "com", default_source=None)
+    assert view_25 is not None
+    assert len(view_25.children) == 25
+    assert [btn.row for btn in view_25.children] == [i // 5 for i in range(25)]
+
+    # Reject >25, empty, missing source when default_source=None, pipe delimiter, and overlong custom_id
+    assert create_problems_overview_view([], "com", default_source=None) is None
+    too_many = [_extra_problem(str(i)) for i in range(26)]
+    assert create_problems_overview_view(too_many, "com", default_source=None) is None
+    assert create_problems_overview_view([{"id": "2000A"}], "com", default_source=None) is None
+    assert create_problems_overview_view([{"id": "2000A"}], "com") is not None  # legacy default_source="leetcode"
+    assert create_problems_overview_view([_extra_problem("2000|A")], "com", default_source=None) is None
+    assert create_problems_overview_view([_extra_problem("x" * 81)], "com", default_source=None) is None
+    overlong_custom_id = [_extra_problem("x" * 75, source="codeforces")]
+    assert create_problems_overview_view(overlong_custom_id, "com", default_source=None) is None
+
+    interaction = _make_interaction()
+    await send_api_error(interaction, "ingestion_required", bot, ephemeral=True)
+    interaction.followup.send.assert_awaited_once_with("errors.api.ingestion_required", ephemeral=True)
+
+
+@pytest.mark.asyncio
+async def test_get_daily_payload_distinguishes_empty_200_from_404_for_additional_sources():
+    bot = _make_bot()
+    bot.api.get_daily_by_source = AsyncMock(
+        side_effect=[
+            {"date": "2026-06-03", "source": "sheep", "problems": []},
+            None,
+        ]
+    )
+
+    empty_payload = await get_daily_payload(bot, source="sheep")
+    not_found_payload = await get_daily_payload(bot, source="sheep", date_str="2026-06-04")
+
+    assert empty_payload == {
+        "challenge_info": None,
+        "problems": [],
+        "history_problems": [],
+        "resolved_date": "2026-06-03",
+        "daily_source": "sheep",
+    }
+    assert not_found_payload is None
