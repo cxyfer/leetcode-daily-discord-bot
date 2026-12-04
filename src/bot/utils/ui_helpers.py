@@ -1311,7 +1311,7 @@ async def send_daily_challenge(
                 footer_text = i18n.t(
                     "daily_extra.daily_footer",
                     locale,
-                    source=resolved_source_label,
+                    source_label=resolved_source_label,
                     date=resolved_date or "",
                 )
             embed = await create_problem_embed(
@@ -1331,6 +1331,25 @@ async def send_daily_challenge(
         elif channel_id:
             target_channel = bot.get_channel(channel_id)
             if target_channel:
+                db = getattr(bot, "db", None)
+                guild_id = getattr(getattr(target_channel, "guild", None), "id", None)
+                active_source = daily_source or f"leetcode.{domain}"
+                if (
+                    db is not None
+                    and isinstance(guild_id, int)
+                    and active_source in DAILY_PUSH_SOURCE_LABELS
+                    and callable(getattr(db, "get_daily_push", None))
+                ):
+                    current_push = db.get_daily_push(guild_id, active_source)
+                    if current_push is None or (
+                        isinstance(current_push, dict) and current_push.get("channel_id") != channel_id
+                    ):
+                        logger.info(
+                            "Skipping daily delivery for guild %s, source %s: push was removed or channel changed",
+                            guild_id,
+                            active_source,
+                        )
+                        return None
                 content_msg = ""
                 if role_id:
                     role = target_channel.guild.get_role(role_id)

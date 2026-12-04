@@ -21,6 +21,7 @@ class ScheduleManagerCog(commands.Cog):
         self.logger = get_scheduler_logger()
         self.scheduled_delivery_lock = asyncio.Lock()
         self.scheduled_deliveries_in_progress = set()
+        self._active_source_tasks: dict[tuple[int, str], set[asyncio.Task]] = {}
 
         # Setup APScheduler (uses MemoryJobStore by default, avoiding Discord object serialization issues)
         job_defaults = {
@@ -178,6 +179,11 @@ class ScheduleManagerCog(commands.Cog):
             )
             return
 
+        task_key = (server_id, source)
+        current_task = asyncio.current_task()
+        if current_task is not None:
+            self._active_source_tasks.setdefault(task_key, set()).add(current_task)
+
         try:
             for attempt in range(len(delays) + 1):
                 try:
@@ -222,6 +228,9 @@ class ScheduleManagerCog(commands.Cog):
                 except ApiRateLimitError:
                     self.logger.warning(f"Server {server_id}, source {source}: rate limited, skipping daily challenge")
                     return
+                except asyncio.CancelledError:
+                    self.logger.info("Cancelled in-flight daily delivery for server %s, source %s", server_id, source)
+                    raise
                 except Exception as e:
                     self.logger.error(
                         f"Error in send_daily_challenge_job for server {server_id}, source {source}: {e}",
@@ -233,9 +242,22 @@ class ScheduleManagerCog(commands.Cog):
                 f"Server {server_id}, source {source}: API still processing after {len(delays) + 1} attempts, skipping"
             )
         finally:
+            if current_task is not None:
+                tasks = self._active_source_tasks.get(task_key)
+                if tasks is not None:
+                    tasks.discard(current_task)
+                    if not tasks:
+                        self._active_source_tasks.pop(task_key, None)
             await self._cleanup_scheduled_delivery(delivery_key)
 
+    def _cancel_active_source_tasks(self, server_id: int, source: str) -> None:
+        current_task = asyncio.current_task()
+        for task in list(self._active_source_tasks.get((server_id, source), ())):
+            if task is not current_task and not task.done():
+                task.cancel()
+
     def _remove_source_job(self, server_id: int, source: str) -> None:
+        self._cancel_active_source_tasks(server_id, source)
         job_id = self._job_id(server_id, source)
         if self.scheduler.get_job(job_id):
             self.scheduler.remove_job(job_id)

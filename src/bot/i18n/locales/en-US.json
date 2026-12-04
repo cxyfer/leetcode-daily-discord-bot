@@ -63,7 +63,8 @@
     "remove": {
       "invalid_action": "Invalid action.",
       "wrong_user": "This action is only available to the original requester.",
-      "expired": "This confirmation has expired. Please use /config remove:True again.",
+      "expired": "This confirmation has expired. Please use /config source:{source} remove:True again.",
+      "stale": "This daily push changed or was already removed before confirmation. Please run /config source:{source} remove:True again.",
       "cancelled": "Daily push removal cancelled.",
       "permission_denied": "You need the **Manage Server** permission to perform this action.",
       "error": "An error occurred while removing the daily push. Please try again later.",

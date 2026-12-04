@@ -1,5 +1,6 @@
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import pytest
 
 from bot.api_client import (
@@ -59,7 +60,12 @@ async def test_get_daily_by_source_without_date_returns_raw_envelope():
 
     assert result == envelope
     normalize_mock.assert_not_called()
-    api._session.request.assert_called_once_with("GET", "daily", params={"source": "sheep"})
+    api._session.request.assert_called_once_with(
+        "GET",
+        "daily",
+        params={"source": "sheep"},
+        timeout=aiohttp.ClientTimeout(total=25),
+    )
 
 
 @pytest.mark.asyncio
@@ -79,6 +85,7 @@ async def test_get_daily_by_source_with_date_passes_date_param():
         "GET",
         "daily",
         params={"source": "0x3f", "date": "2026-06-02"},
+        timeout=aiohttp.ClientTimeout(total=25),
     )
 
 
@@ -94,6 +101,7 @@ async def test_get_daily_by_source_returns_none_on_404():
         "GET",
         "daily",
         params={"source": "0x3f", "date": "2026-06-06"},
+        timeout=aiohttp.ClientTimeout(total=25),
     )
 
 
@@ -203,3 +211,16 @@ async def test_http_202_invalid_json_raises_processing_error():
 
     assert exc_info.value.detail == "Invalid response body"
     assert resp.json.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_source_daily_requests_reserve_at_least_25s_timeout_for_upstream_wait():
+    api = OjApiClient("https://example.test/api/v1", timeout=10)
+    api._do_request = AsyncMock(return_value={"date": "2026-06-09", "source": "sheep", "problems": []})
+
+    await api.get_daily(source="sheep")
+
+    assert api._do_request.await_count == 1
+    timeout = api._do_request.await_args.kwargs["timeout"]
+    assert isinstance(timeout, aiohttp.ClientTimeout)
+    assert timeout.total >= 25

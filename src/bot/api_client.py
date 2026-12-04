@@ -185,8 +185,11 @@ class OjApiClient:
         self._inflight[key] = future
         try:
             request_kwargs = kwargs.copy()
-            if timeout is not None:
-                request_kwargs["timeout"] = timeout
+            effective_timeout = timeout
+            if effective_timeout is None and path == "daily" and isinstance(params, dict) and params.get("source"):
+                effective_timeout = aiohttp.ClientTimeout(total=max(self._timeout, 25))
+            if effective_timeout is not None:
+                request_kwargs["timeout"] = effective_timeout
             result = await self._do_request(method, path, **request_kwargs)
             future.set_result(result)
             return result

@@ -1,3 +1,4 @@
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -6,6 +7,7 @@ import pytest
 from discord.ext import commands
 
 from bot.api_client import ApiDailyNotFoundError, OjApiClient
+from bot.i18n import I18nService
 from bot.utils import ui_helpers
 from bot.utils.ui_helpers import get_daily_payload, send_daily_challenge
 
@@ -262,17 +264,33 @@ async def test_leetcode_source_push_preserves_history_lookup(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_single_problem_additional_source_push_uses_localized_daily_footer(monkeypatch):
+@pytest.mark.parametrize("locale", ["zh-TW", "en-US", "zh-CN"])
+async def test_single_problem_additional_source_push_uses_localized_daily_footer(locale):
     problem = _problem("1A", "A")
     daily = {"date": "2026-06-09", "source": "sheep", "problems": [problem]}
-    bot, _ = _bot_with_daily(daily)
-    bot.i18n.t = MagicMock(
-        side_effect=lambda key, locale, **kwargs: f"{locale}:{key}:{kwargs.get('source')}:{kwargs.get('date')}"
-    )
-    embed_spy = AsyncMock(return_value=discord.Embed(title="A"))
-    monkeypatch.setattr(ui_helpers, "create_problem_embed", embed_spy)
-    monkeypatch.setattr(ui_helpers, "create_problem_view", AsyncMock(return_value=MagicMock()))
+    bot, channel = _bot_with_daily(daily)
+    bot.i18n = I18nService(locales_dir=Path(__file__).resolve().parents[1] / "src" / "bot" / "i18n" / "locales")
 
-    await send_daily_challenge(bot=bot, channel_id=123, daily_source="sheep", guild_locale="zh-TW")
+    await send_daily_challenge(bot=bot, channel_id=123, daily_source="sheep", guild_locale=locale)
 
-    assert embed_spy.await_args.kwargs["footer_text"] == "zh-TW:daily_extra.daily_footer:Sheep:2026-06-09"
+    embed = channel.send.await_args.kwargs["embed"]
+    footer = embed.footer.text
+    assert "Sheep" in footer
+    assert "2026-06-09" in footer
+    assert "{source_label}" not in footer
+    assert "{date}" not in footer
+
+
+@pytest.mark.asyncio
+async def test_send_daily_challenge_aborts_when_push_removed_before_discord_send():
+    problem = _problem("1A", "A")
+    daily = {"date": "2026-06-09", "source": "sheep", "problems": [problem]}
+    bot, channel = _bot_with_daily(daily)
+    channel.guild = SimpleNamespace(id=999, get_role=MagicMock(return_value=None))
+    bot.db = SimpleNamespace(get_daily_push=MagicMock(return_value=None))
+
+    result = await send_daily_challenge(bot=bot, channel_id=123, daily_source="sheep", guild_locale="zh-TW")
+
+    assert result is None
+    bot.db.get_daily_push.assert_called_once_with(999, "sheep")
+    channel.send.assert_not_awaited()

@@ -288,3 +288,68 @@ def test_set_daily_push_and_language_rolls_back_atomically_on_failure(tmp_path):
     assert manager.set_daily_push_and_language(1, "leetcode.com", 999, language="en-US") is False
     assert manager.get_server_settings(1) == {"server_id": 1, "language": "zh-TW"}
     assert manager.get_daily_push(1, "leetcode.com")["channel_id"] == 100
+
+
+def test_migration_backup_is_created_with_0600_permissions(tmp_path):
+    import stat
+
+    db_path = tmp_path / "restricted.sqlite"
+    _create_legacy_database(db_path)
+    db_path.chmod(0o600)
+
+    SettingsDatabaseManager(db_path)
+
+    backups = list(tmp_path.glob("restricted.sqlite.*.pre-push-redesign.bak"))
+    assert len(backups) == 1
+    assert stat.S_IMODE(backups[0].stat().st_mode) == 0o600
+
+
+def test_mixed_schema_conflict_fails_without_overwriting_existing_data(tmp_path):
+    db_path = tmp_path / "conflict.sqlite"
+    _create_legacy_database(db_path)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE daily_push_settings (
+                server_id INTEGER NOT NULL,
+                source TEXT NOT NULL CHECK (source IN ('leetcode.com', 'sheep', '0x3f')),
+                channel_id INTEGER NOT NULL,
+                role_id INTEGER,
+                post_time TEXT NOT NULL DEFAULT '00:00',
+                timezone TEXT NOT NULL DEFAULT 'UTC',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (server_id, source)
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO daily_push_settings (server_id, source, channel_id, role_id, post_time, timezone) "
+            "VALUES (1, 'leetcode.com', 999, 201, '08:00', 'Asia/Taipei')"
+        )
+
+    with pytest.raises(RuntimeError, match="Conflicting legacy and normalized"):
+        SettingsDatabaseManager(db_path)
+
+    assert "channel_id" in _table_columns(db_path, "server_settings")
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute(
+            "SELECT channel_id FROM daily_push_settings WHERE server_id = 1 AND source = 'leetcode.com'"
+        ).fetchone() == (999,)
+
+
+def test_delete_daily_push_rejects_stale_version_after_recreate(tmp_path):
+    manager = SettingsDatabaseManager(tmp_path / "versioned.sqlite")
+    assert manager.set_daily_push(1, "sheep", 100)
+    stale_version = manager.get_daily_push_version(1, "sheep")
+    assert stale_version is not None
+
+    assert manager.delete_daily_push(1, "sheep", expected_version=stale_version) is True
+    assert manager.set_daily_push(1, "sheep", 200)
+    new_version = manager.get_daily_push_version(1, "sheep")
+    assert new_version != stale_version
+
+    assert manager.delete_daily_push(1, "sheep", expected_version=stale_version) is False
+    assert manager.get_daily_push(1, "sheep")["channel_id"] == 200
+    assert manager.delete_daily_push(1, "sheep", expected_version=new_version) is True
+    assert manager.get_daily_push(1, "sheep") is None

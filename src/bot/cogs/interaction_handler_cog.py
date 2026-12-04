@@ -109,10 +109,16 @@ class InteractionHandlerCog(commands.Cog):
 
         custom_id = interaction.data.get("custom_id", "")
         parts = custom_id.split("|")
+        expected_version: str | None = None
         try:
-            if len(parts) != 5:
+            if len(parts) == 5:
+                action, raw_guild_id, raw_user_id, raw_exp_unix, source = parts
+            elif len(parts) == 6:
+                action, raw_guild_id, raw_user_id, raw_exp_unix, source, expected_version = parts
+                if not expected_version:
+                    raise ValueError
+            else:
                 raise ValueError
-            action, raw_guild_id, raw_user_id, raw_exp_unix, source = parts
             guild_id = int(raw_guild_id)
             user_id = int(raw_user_id)
             exp_unix = int(raw_exp_unix)
@@ -131,7 +137,10 @@ class InteractionHandlerCog(commands.Cog):
             await interaction.response.send_message(i18n.t("errors.remove.wrong_user", locale), ephemeral=True)
             return
         if int(time.time()) > exp_unix:
-            await interaction.response.send_message(i18n.t("errors.remove.expired", locale), ephemeral=True)
+            await interaction.response.send_message(
+                i18n.t("errors.remove.expired", locale, source=source),
+                ephemeral=True,
+            )
             return
 
         if action == "config_remove_cancel":
@@ -145,7 +154,18 @@ class InteractionHandlerCog(commands.Cog):
         if not interaction.user.guild_permissions.manage_guild:
             await interaction.response.send_message(i18n.t("errors.remove.permission_denied", locale), ephemeral=True)
             return
-        if not self.bot.db.delete_daily_push(guild_id, source):
+        deleted = (
+            self.bot.db.delete_daily_push(guild_id, source, expected_version=expected_version)
+            if expected_version is not None
+            else self.bot.db.delete_daily_push(guild_id, source)
+        )
+        if not deleted:
+            if expected_version is not None:
+                await interaction.response.send_message(
+                    i18n.t("errors.remove.stale", locale, source=source),
+                    ephemeral=True,
+                )
+                return
             await interaction.response.send_message(i18n.t("errors.remove.error", locale), ephemeral=True)
             return
         await self.bot.reschedule_daily_challenge(guild_id, "config_remove", source=source)

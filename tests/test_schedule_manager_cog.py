@@ -232,3 +232,40 @@ async def test_app_reschedule_helper_forwards_optional_source():
     await helper(123, "config_update", source="sheep")
 
     schedule_cog.reschedule_daily_challenge.assert_awaited_once_with(123, "sheep")
+
+
+@pytest.mark.asyncio
+async def test_removing_source_cancels_inflight_delivery_and_keeps_peer_sources(monkeypatch):
+    bot = _make_bot()
+    bot.db.get_daily_push.side_effect = lambda _sid, src: (None if src == "sheep" else _push(src))
+    cog = ScheduleManagerCog(bot)
+    monkeypatch.setattr(cog.scheduler, "get_job", MagicMock(return_value=None))
+    monkeypatch.setattr(cog.scheduler, "add_job", MagicMock())
+
+    sheep_started = asyncio.Event()
+    peer_started = asyncio.Event()
+    release_peer = asyncio.Event()
+    sent_sources = []
+
+    async def fake_send_daily_challenge(*, daily_source=None, **_kwargs):
+        if daily_source == "sheep":
+            sheep_started.set()
+            await asyncio.Future()  # wait until cancelled
+        peer_started.set()
+        await release_peer.wait()
+        sent_sources.append(daily_source)
+        return {"title": "OK"}
+
+    monkeypatch.setattr(schedule_module, "send_daily_challenge", fake_send_daily_challenge)
+
+    sheep_task = asyncio.create_task(cog.send_daily_challenge_job(123, "sheep", 456, 789))
+    peer_task = asyncio.create_task(cog.send_daily_challenge_job(123, "0x3f", 456, 789))
+    await asyncio.gather(sheep_started.wait(), peer_started.wait())
+
+    await cog.reschedule_daily_challenge(123, "sheep")
+    with pytest.raises(asyncio.CancelledError):
+        await sheep_task
+
+    release_peer.set()
+    await peer_task
+    assert sent_sources == ["0x3f"]

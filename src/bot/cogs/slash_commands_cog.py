@@ -785,19 +785,21 @@ class SlashCommandsCog(commands.Cog):
                 locale,
             )
             exp_unix = int(time.time()) + 180
+            version = self.bot.db.get_daily_push_version(server_id, source)
+            version_suffix = f"|{version}" if isinstance(version, str) and version else ""
             view = discord.ui.View(timeout=180)
             view.add_item(
                 discord.ui.Button(
                     label=i18n.t("ui.buttons.confirm_remove", locale),
                     style=discord.ButtonStyle.danger,
-                    custom_id=f"config_remove_confirm|{server_id}|{interaction.user.id}|{exp_unix}|{source}",
+                    custom_id=f"config_remove_confirm|{server_id}|{interaction.user.id}|{exp_unix}|{source}{version_suffix}",
                 )
             )
             view.add_item(
                 discord.ui.Button(
                     label=i18n.t("ui.buttons.cancel", locale),
                     style=discord.ButtonStyle.secondary,
-                    custom_id=f"config_remove_cancel|{server_id}|{interaction.user.id}|{exp_unix}|{source}",
+                    custom_id=f"config_remove_cancel|{server_id}|{interaction.user.id}|{exp_unix}|{source}{version_suffix}",
                 )
             )
             await interaction.response.send_message(

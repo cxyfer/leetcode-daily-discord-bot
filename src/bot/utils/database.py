@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -91,6 +92,8 @@ class SettingsDatabaseManager:
     def _create_migration_backup(self, connection: sqlite3.Connection) -> Path:
         timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         backup_path = Path(f"{self.db_path}.{timestamp}.pre-push-redesign.bak")
+        fd = os.open(backup_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.close(fd)
         backup_connection = sqlite3.connect(backup_path)
         try:
             with backup_connection:
@@ -147,6 +150,28 @@ class SettingsDatabaseManager:
                     FROM daily_push_settings
                     """
                 ).fetchall()
+                legacy_rows_by_server = {
+                    row[0]: row[1:]
+                    for row in connection.execute(
+                        f"""
+                        SELECT
+                            server_id,
+                            channel_id,
+                            {column_or_default("role_id", "NULL")},
+                            {column_or_default("post_time", "'00:00'")},
+                            {column_or_default("timezone", "'UTC'")}
+                        FROM server_settings
+                        """
+                    ).fetchall()
+                }
+                for row in preserved_pushes:
+                    server_id, row_source, ch_id, r_id, p_time, tz = row[:6]
+                    if row_source == DEFAULT_DAILY_PUSH_SOURCE and server_id in legacy_rows_by_server:
+                        if (ch_id, r_id, p_time, tz) != legacy_rows_by_server[server_id]:
+                            raise RuntimeError(
+                                f"Conflicting legacy and normalized {DEFAULT_DAILY_PUSH_SOURCE} push settings "
+                                f"for server {server_id}"
+                            )
                 connection.execute("DROP TABLE daily_push_settings")
 
             connection.execute("ALTER TABLE server_settings RENAME TO legacy_server_settings")
@@ -306,6 +331,24 @@ class SettingsDatabaseManager:
             "timezone": row[5],
         }
 
+    @staticmethod
+    def _compute_push_version(row: tuple) -> str:
+        payload = "|".join("" if value is None else str(value) for value in row)
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:8]
+
+    def get_daily_push_version(self, server_id: int, source: str) -> str | None:
+        validate_daily_push_source(source)
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT rowid, channel_id, role_id, post_time, timezone, updated_at
+                FROM daily_push_settings
+                WHERE server_id = ? AND source = ?
+                """,
+                (server_id, source),
+            ).fetchone()
+        return self._compute_push_version(row) if row else None
+
     def get_daily_push(self, server_id: int, source: str) -> dict | None:
         validate_daily_push_source(source)
         with self._connect() as connection:
@@ -384,15 +427,26 @@ class SettingsDatabaseManager:
             logger.error("Error setting daily push: %s", exc)
             return False
 
-    def delete_daily_push(self, server_id: int, source: str) -> bool:
+    def delete_daily_push(self, server_id: int, source: str, expected_version: str | None = None) -> bool:
         validate_daily_push_source(source)
         try:
             with self._connect() as connection:
-                connection.execute(
+                if expected_version is not None:
+                    row = connection.execute(
+                        """
+                        SELECT rowid, channel_id, role_id, post_time, timezone, updated_at
+                        FROM daily_push_settings
+                        WHERE server_id = ? AND source = ?
+                        """,
+                        (server_id, source),
+                    ).fetchone()
+                    if row is None or self._compute_push_version(row) != expected_version:
+                        return False
+                cursor = connection.execute(
                     "DELETE FROM daily_push_settings WHERE server_id = ? AND source = ?",
                     (server_id, source),
                 )
-            return True
+                return cursor.rowcount > 0 if expected_version is not None else True
         except sqlite3.Error as exc:
             logger.error("Error deleting daily push: %s", exc)
             return False

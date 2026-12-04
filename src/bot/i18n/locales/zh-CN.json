@@ -63,7 +63,8 @@
     "remove": {
       "invalid_action": "无效的操作。",
       "wrong_user": "此操作仅限原发起者使用。",
-      "expired": "此确认已过期，请重新使用 /config remove:True。",
+      "expired": "此确认已过期，请重新使用 /config source:{source} remove:True。",
+      "stale": "此来源的推送配置在确认期间已被更改或移除，请重新使用 /config source:{source} remove:True。",
       "cancelled": "已取消移除推送。",
       "permission_denied": "您需要「管理服务器」权限才能执行此操作。",
       "error": "移除推送时发生错误，请稍后再试。",

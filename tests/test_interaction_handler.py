@@ -1,5 +1,7 @@
 # tests/test_interaction_handler.py
 import asyncio
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
@@ -8,7 +10,11 @@ from discord.ext import commands
 
 from bot.api_client import ApiEmbeddingError, ApiEmbeddingTimeoutError, ApiError, ApiNetworkError
 from bot.cogs import interaction_handler_cog as interaction_handler_module
+from bot.cogs import slash_commands_cog as slash_module
 from bot.cogs.interaction_handler_cog import InteractionHandlerCog
+from bot.cogs.slash_commands_cog import SlashCommandsCog
+from bot.i18n import I18nService
+from bot.utils.database import SettingsDatabaseManager
 from bot.utils.ui_helpers import create_similar_results_message
 
 
@@ -528,6 +534,84 @@ class TestInteractionHandler:
         assert "view" in kwargs
         assert kwargs["embed"].title.startswith("🔴 P1001:")
         assert kwargs["view"].children[0].custom_id == "problem|luogu|P1001|desc"
+
+
+@pytest.mark.asyncio
+async def test_config_remove_rejects_recreated_push_and_formats_expired_source(tmp_path, monkeypatch):
+    db = SettingsDatabaseManager(tmp_path / "remove-version.sqlite")
+    assert db.set_daily_push(987654321, "sheep", 111)
+    i18n = I18nService(locales_dir=Path(__file__).resolve().parents[1] / "src" / "bot" / "i18n" / "locales")
+
+    bot = MagicMock(spec=commands.Bot)
+    bot.db = db
+    bot.i18n = i18n
+    bot.config = SimpleNamespace(default_locale="zh-TW")
+    bot.get_channel.side_effect = lambda ch_id: SimpleNamespace(mention=f"<#{ch_id}>")
+    bot.reschedule_daily_challenge = AsyncMock()
+
+    interaction = AsyncMock(spec=discord.Interaction)
+    interaction.guild = MagicMock()
+    interaction.guild.id = 987654321
+    interaction.guild.name = "Test Guild"
+    interaction.guild.get_role.return_value = None
+    interaction.user = MagicMock()
+    interaction.user.id = 123456789
+    interaction.user.guild_permissions.manage_guild = True
+    interaction.guild_locale = None
+    interaction.locale = discord.Locale.american_english
+    interaction.response = AsyncMock()
+
+    monkeypatch.setattr(slash_module.time, "time", lambda: 100)
+    await SlashCommandsCog(bot).config_command.callback(
+        SlashCommandsCog(bot),
+        interaction,
+        channel=None,
+        role=None,
+        post_time=None,
+        timezone=None,
+        clear_role=False,
+        language=None,
+        reset=False,
+        source="sheep",
+        remove=True,
+    )
+    confirm_custom_id = interaction.response.send_message.await_args.kwargs["view"].children[0].custom_id
+    assert len(confirm_custom_id.split("|")) == 6
+
+    # Another admin deletes and recreates the sheep push in the meantime
+    assert db.delete_daily_push(987654321, "sheep")
+    assert db.set_daily_push(987654321, "sheep", 222)
+
+    handler = InteractionHandlerCog(bot)
+    click = AsyncMock(spec=discord.Interaction)
+    click.type = discord.InteractionType.component
+    click.guild = interaction.guild
+    click.guild_locale = None
+    click.locale = discord.Locale.american_english
+    click.user = interaction.user
+    click.response = AsyncMock()
+    click.data = {"custom_id": confirm_custom_id}
+
+    monkeypatch.setattr(interaction_handler_module.time, "time", lambda: 150)
+    await handler.on_interaction(click)
+
+    assert db.get_daily_push(987654321, "sheep")["channel_id"] == 222
+    assert "source:sheep remove:True" in click.response.send_message.await_args.args[0]
+    bot.reschedule_daily_challenge.assert_not_awaited()
+
+    # Expired button also includes source:sheep in all locales
+    monkeypatch.setattr(interaction_handler_module.time, "time", lambda: 300)
+    click_expired = AsyncMock(spec=discord.Interaction)
+    click_expired.type = discord.InteractionType.component
+    click_expired.guild = interaction.guild
+    click_expired.guild_locale = None
+    click_expired.locale = discord.Locale.taiwan_chinese
+    click_expired.user = interaction.user
+    click_expired.response = AsyncMock()
+    click_expired.data = {"custom_id": confirm_custom_id}
+
+    await handler.on_interaction(click_expired)
+    assert "source:sheep remove:True" in click_expired.response.send_message.await_args.args[0]
 
 
 if __name__ == "__main__":

@@ -150,6 +150,24 @@ def copy_legacy_daily_push_settings(conn: sqlite3.Connection) -> bool:
         "COALESCE(updated_at, CURRENT_TIMESTAMP)" if "updated_at" in legacy_columns else "CURRENT_TIMESTAMP"
     )
 
+    conflicts = conn.execute(
+        """
+        SELECT legacy.server_id
+        FROM old.server_settings AS legacy
+        JOIN main.daily_push_settings AS existing
+            ON existing.server_id = legacy.server_id AND existing.source = 'leetcode.com'
+        WHERE existing.channel_id != legacy.channel_id
+           OR existing.role_id IS NOT legacy.role_id
+           OR existing.post_time != COALESCE(legacy.post_time, '00:00')
+           OR existing.timezone != COALESCE(legacy.timezone, 'UTC')
+        """
+    ).fetchall()
+    if conflicts:
+        conflict_ids = ", ".join(str(row[0]) for row in conflicts)
+        raise RuntimeError(
+            f"Conflicting legacy and normalized leetcode.com push settings for server(s): {conflict_ids}"
+        )
+
     conn.execute(
         f"""
         INSERT OR IGNORE INTO main.daily_push_settings
