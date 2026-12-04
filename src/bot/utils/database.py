@@ -1,8 +1,10 @@
+import contextlib
 import json
 import logging
 import os
 import sqlite3
 import time
+from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 
@@ -51,10 +53,15 @@ class SettingsDatabaseManager:
         self._init_db()
         logger.info(f"Database manager initialized with database at {self.db_path}")
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextlib.contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
         connection = sqlite3.connect(self.db_path)
         connection.execute("PRAGMA foreign_keys = ON")
-        return connection
+        try:
+            with connection:
+                yield connection
+        finally:
+            connection.close()
 
     @staticmethod
     def _table_exists(connection: sqlite3.Connection, table_name: str) -> bool:
@@ -84,8 +91,12 @@ class SettingsDatabaseManager:
     def _create_migration_backup(self, connection: sqlite3.Connection) -> Path:
         timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         backup_path = Path(f"{self.db_path}.{timestamp}.pre-push-redesign.bak")
-        with sqlite3.connect(backup_path) as backup_connection:
-            connection.backup(backup_connection)
+        backup_connection = sqlite3.connect(backup_path)
+        try:
+            with backup_connection:
+                connection.backup(backup_connection)
+        finally:
+            backup_connection.close()
         logger.info("Created pre-migration database backup at %s", backup_path)
         return backup_path
 
@@ -121,6 +132,18 @@ class SettingsDatabaseManager:
 
         connection.execute("BEGIN IMMEDIATE")
         try:
+            # Drop any pre-existing push table before renaming server_settings so SQLite does
+            # not retarget its foreign key to legacy_server_settings.
+            preserved_pushes: list[tuple] = []
+            if self._table_exists(connection, "daily_push_settings"):
+                preserved_pushes = connection.execute(
+                    """
+                    SELECT server_id, source, channel_id, role_id, post_time, timezone, created_at, updated_at
+                    FROM daily_push_settings
+                    """
+                ).fetchall()
+                connection.execute("DROP TABLE daily_push_settings")
+
             connection.execute("ALTER TABLE server_settings RENAME TO legacy_server_settings")
             self._create_settings_tables(connection)
             connection.execute(
@@ -151,6 +174,20 @@ class SettingsDatabaseManager:
                 """,
                 (DEFAULT_DAILY_PUSH_SOURCE,),
             )
+            if preserved_pushes:
+                migrated_server_ids = {
+                    row[0] for row in connection.execute("SELECT server_id FROM server_settings").fetchall()
+                }
+                valid_preserved = [row for row in preserved_pushes if row[0] in migrated_server_ids]
+                if valid_preserved:
+                    connection.executemany(
+                        """
+                        INSERT OR IGNORE INTO daily_push_settings
+                            (server_id, source, channel_id, role_id, post_time, timezone, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        valid_preserved,
+                    )
             self._validate_legacy_migration(connection, legacy_count)
             connection.execute("DROP TABLE legacy_server_settings")
             connection.commit()

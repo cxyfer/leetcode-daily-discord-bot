@@ -143,13 +143,16 @@ def copy_legacy_daily_push_settings(conn: sqlite3.Connection) -> bool:
     if not required_columns.issubset(legacy_columns):
         return False
 
+    created_at_col = "created_at" if "created_at" in legacy_columns else "CURRENT_TIMESTAMP"
+    updated_at_col = "updated_at" if "updated_at" in legacy_columns else "CURRENT_TIMESTAMP"
+
     conn.execute(
-        """
+        f"""
         INSERT INTO main.daily_push_settings
             (server_id, source, channel_id, role_id, post_time, timezone, created_at, updated_at)
         SELECT
             server_id, 'leetcode.com', channel_id, role_id, post_time, timezone,
-            created_at, updated_at
+            {created_at_col}, {updated_at_col}
         FROM old.server_settings
         """
     )

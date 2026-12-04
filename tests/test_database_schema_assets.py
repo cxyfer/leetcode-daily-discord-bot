@@ -237,3 +237,48 @@ def test_cleanup_runtime_db_converts_legacy_server_settings_to_leetcode_push(tmp
 
     assert guild_row == (123, "en-US")
     assert push_row == (123, "leetcode.com", 456, 789, "08:30", "Asia/Taipei")
+
+
+def test_cleanup_runtime_db_converts_legacy_server_settings_without_timestamps(tmp_path, cleanup_runtime_module):
+    db_path = tmp_path / "legacy-settings-no-ts.sqlite"
+    temp_db_path = tmp_path / "legacy-settings-no-ts.cleanup-tmp.sqlite"
+
+    with sqlite3.connect(db_path) as connection:
+        connection.execute(
+            """
+            CREATE TABLE server_settings (
+                server_id INTEGER PRIMARY KEY,
+                channel_id INTEGER NOT NULL,
+                role_id INTEGER,
+                post_time TEXT DEFAULT '00:00',
+                timezone TEXT DEFAULT 'UTC',
+                language TEXT NOT NULL DEFAULT 'zh-TW'
+            )
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO server_settings
+                (server_id, channel_id, role_id, post_time, timezone, language)
+            VALUES (456, 789, NULL, '09:00', 'UTC', 'zh-TW')
+            """
+        )
+
+    copied_tables = cleanup_runtime_module.rebuild_database(
+        db_path,
+        INIT_SCHEMA_PATH,
+        temp_db_path,
+    )
+
+    assert "server_settings" in copied_tables
+    assert "daily_push_settings" in copied_tables
+    with sqlite3.connect(temp_db_path) as connection:
+        push_row = connection.execute(
+            """
+            SELECT server_id, source, channel_id, role_id, post_time, timezone, created_at, updated_at
+            FROM daily_push_settings
+            """
+        ).fetchone()
+
+    assert push_row[:6] == (456, "leetcode.com", 789, None, "09:00", "UTC")
+    assert push_row[6] is not None and push_row[7] is not None

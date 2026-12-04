@@ -190,3 +190,46 @@ def test_legacy_migration_validation_failure_rolls_back(tmp_path, monkeypatch):
             is None
         )
     assert len(list(tmp_path.glob("legacy.sqlite.*.pre-push-redesign.bak"))) == 1
+
+
+def test_legacy_migration_recreates_preexisting_daily_push_table_without_dangling_fk(tmp_path):
+    db_path = tmp_path / "legacy-with-precreated-push.sqlite"
+    _create_legacy_database(db_path)
+
+    with sqlite3.connect(db_path) as connection:
+        connection.execute(
+            """
+            CREATE TABLE daily_push_settings (
+                server_id INTEGER NOT NULL,
+                source TEXT NOT NULL CHECK (source IN ('leetcode.com', 'sheep', '0x3f')),
+                channel_id INTEGER NOT NULL,
+                role_id INTEGER,
+                post_time TEXT NOT NULL DEFAULT '00:00',
+                timezone TEXT NOT NULL DEFAULT 'UTC',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (server_id, source),
+                FOREIGN KEY (server_id) REFERENCES server_settings(server_id) ON DELETE CASCADE
+            )
+            """
+        )
+        connection.execute("INSERT INTO daily_push_settings (server_id, source, channel_id) VALUES (1, 'sheep', 999)")
+
+    manager = SettingsDatabaseManager(db_path)
+
+    assert manager.get_daily_push(1, "leetcode.com")["channel_id"] == 101
+    assert manager.get_daily_push(1, "sheep")["channel_id"] == 999
+    assert manager.set_daily_push(2, "0x3f", 202)
+    assert manager.get_daily_push(2, "0x3f")["channel_id"] == 202
+    assert manager.delete_server_settings(1)
+    assert manager.get_daily_pushes(1) == []
+
+
+def test_connect_closes_sqlite_connection_after_context_exit(tmp_path):
+    manager = SettingsDatabaseManager(tmp_path / "conn.sqlite")
+
+    with manager._connect() as connection:
+        assert connection.execute("SELECT 1").fetchone()[0] == 1
+
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        connection.execute("SELECT 1")
