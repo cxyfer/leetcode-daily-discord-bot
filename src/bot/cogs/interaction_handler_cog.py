@@ -15,6 +15,7 @@ from bot.api_client import (
 )
 from bot.leetcode import html_to_text
 from bot.utils.daily_sources import validate_daily_push_source
+from bot.utils.database import SettingsDatabaseManager
 from bot.utils.logger import get_commands_logger
 from bot.utils.ui_helpers import (
     _get_locale,
@@ -154,20 +155,35 @@ class InteractionHandlerCog(commands.Cog):
         if not interaction.user.guild_permissions.manage_guild:
             await interaction.response.send_message(i18n.t("errors.remove.permission_denied", locale), ephemeral=True)
             return
-        deleted = (
-            self.bot.db.delete_daily_push(guild_id, source, expected_version=expected_version)
-            if expected_version is not None
-            else self.bot.db.delete_daily_push(guild_id, source)
-        )
-        if not deleted:
-            if expected_version is not None:
-                await interaction.response.send_message(
-                    i18n.t("errors.remove.stale", locale, source=source),
-                    ephemeral=True,
-                )
-                return
-            await interaction.response.send_message(i18n.t("errors.remove.error", locale), ephemeral=True)
+
+        if expected_version is None and isinstance(self.bot.db, SettingsDatabaseManager):
+            await interaction.response.send_message(i18n.t("errors.remove.invalid_action", locale), ephemeral=True)
             return
+
+        if expected_version is not None:
+            checked_fn = getattr(self.bot.db, "delete_daily_push_checked", None)
+            outcome = checked_fn(guild_id, source, expected_version) if callable(checked_fn) else None
+            if outcome in {"deleted", "stale", "error"}:
+                if outcome == "stale":
+                    await interaction.response.send_message(
+                        i18n.t("errors.remove.stale", locale, source=source),
+                        ephemeral=True,
+                    )
+                    return
+                if outcome == "error":
+                    await interaction.response.send_message(i18n.t("errors.remove.error", locale), ephemeral=True)
+                    return
+            else:
+                if not self.bot.db.delete_daily_push(guild_id, source, expected_version=expected_version):
+                    await interaction.response.send_message(
+                        i18n.t("errors.remove.stale", locale, source=source),
+                        ephemeral=True,
+                    )
+                    return
+        else:
+            if not self.bot.db.delete_daily_push(guild_id, source):
+                await interaction.response.send_message(i18n.t("errors.remove.error", locale), ephemeral=True)
+                return
         await self.bot.reschedule_daily_challenge(guild_id, "config_remove", source=source)
         await interaction.response.edit_message(
             content=i18n.t("errors.remove.success", locale),

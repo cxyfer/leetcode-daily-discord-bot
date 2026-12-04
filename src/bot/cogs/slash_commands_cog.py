@@ -765,7 +765,17 @@ class SlashCommandsCog(commands.Cog):
             return
 
         if remove:
-            push = self.bot.db.get_daily_push(server_id, source)
+            push = None
+            version = None
+            get_with_version = getattr(self.bot.db, "get_daily_push_with_version", None)
+            if callable(get_with_version):
+                pair = get_with_version(server_id, source)
+                if isinstance(pair, tuple) and len(pair) == 2:
+                    push, version = pair
+            if push is None and not isinstance(version, str):
+                push = self.bot.db.get_daily_push(server_id, source)
+                if push:
+                    version = self.bot.db.get_daily_push_version(server_id, source)
             if not push:
                 await interaction.response.send_message(
                     i18n.t(
@@ -785,7 +795,6 @@ class SlashCommandsCog(commands.Cog):
                 locale,
             )
             exp_unix = int(time.time()) + 180
-            version = self.bot.db.get_daily_push_version(server_id, source)
             version_suffix = f"|{version}" if isinstance(version, str) and version else ""
             view = discord.ui.View(timeout=180)
             view.add_item(
@@ -850,6 +859,7 @@ class SlashCommandsCog(commands.Cog):
                 return
 
         selected_source = source or DEFAULT_DAILY_PUSH_SOURCE
+        push_changed = False
         if push_update_requested:
             current_push = self.bot.db.get_daily_push(server_id, selected_source)
             if not current_push and not channel:
@@ -876,25 +886,31 @@ class SlashCommandsCog(commands.Cog):
             if timezone is not None:
                 base["timezone"] = timezone
 
-            if language:
-                update_success = self.bot.db.set_daily_push_and_language(
-                    server_id,
-                    selected_source,
-                    base["channel_id"],
-                    base["role_id"],
-                    base["post_time"],
-                    base["timezone"],
-                    language=language,
-                )
+            push_changed = current_push is None or any(
+                current_push.get(field) != base[field] for field in ("channel_id", "role_id", "post_time", "timezone")
+            )
+            if push_changed:
+                if language:
+                    update_success = self.bot.db.set_daily_push_and_language(
+                        server_id,
+                        selected_source,
+                        base["channel_id"],
+                        base["role_id"],
+                        base["post_time"],
+                        base["timezone"],
+                        language=language,
+                    )
+                else:
+                    update_success = self.bot.db.set_daily_push(
+                        server_id,
+                        selected_source,
+                        base["channel_id"],
+                        base["role_id"],
+                        base["post_time"],
+                        base["timezone"],
+                    )
             else:
-                update_success = self.bot.db.set_daily_push(
-                    server_id,
-                    selected_source,
-                    base["channel_id"],
-                    base["role_id"],
-                    base["post_time"],
-                    base["timezone"],
-                )
+                update_success = self.bot.db.set_server_language(server_id, language) if language else True
         else:
             update_success = self.bot.db.set_server_language(server_id, language) if language else True
 
@@ -902,7 +918,7 @@ class SlashCommandsCog(commands.Cog):
             await interaction.response.send_message(i18n.t("errors.config.settings_error", locale), ephemeral=True)
             return
 
-        if push_update_requested:
+        if push_changed:
             await self._reschedule_if_available(server_id, "config", selected_source)
 
         settings = self.bot.db.get_server_settings(server_id) or {}

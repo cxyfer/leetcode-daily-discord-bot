@@ -102,12 +102,25 @@ class ScheduleManagerCog(commands.Cog):
             if self.scheduler.get_job(job_id):
                 self.scheduler.remove_job(job_id)
 
+            expected_version = server_settings.get("version")
+            if not isinstance(expected_version, str) or not expected_version:
+                get_version = getattr(getattr(self.bot, "db", None), "get_daily_push_version", None)
+                if callable(get_version):
+                    candidate = get_version(server_id, source)
+                    if isinstance(candidate, str) and candidate:
+                        expected_version = candidate
+
+            job_kwargs: dict[str, str] = {}
+            if isinstance(expected_version, str) and expected_version:
+                job_kwargs["expected_version"] = expected_version
+
             # Add new job
             self.scheduler.add_job(
                 func=self.send_daily_challenge_job,
                 trigger=trigger,
                 id=job_id,
                 args=[server_id, source, channel_id, role_id, timezone_str],
+                kwargs=job_kwargs,
                 replace_existing=True,
                 misfire_grace_time=300,  # 5 minutes grace time
                 name=f"Daily Challenge for Server {server_id} ({source})",
@@ -149,6 +162,8 @@ class ScheduleManagerCog(commands.Cog):
         channel_id: int,
         role_id: int = None,
         timezone_str: str = DEFAULT_TIMEZONE,
+        *,
+        expected_version: str | None = None,
     ):
         """Job function called by APScheduler to send daily challenges"""
         self.logger.info(
@@ -156,6 +171,18 @@ class ScheduleManagerCog(commands.Cog):
             server_id,
             source,
         )
+
+        if expected_version is not None:
+            get_version = getattr(getattr(self.bot, "db", None), "get_daily_push_version", None)
+            if callable(get_version):
+                live_version = get_version(server_id, source)
+                if live_version is None or (isinstance(live_version, str) and live_version != expected_version):
+                    self.logger.info(
+                        "Skipping stale scheduled job for server %s, source %s (version changed before start)",
+                        server_id,
+                        source,
+                    )
+                    return
 
         # Resolve guild locale: DB setting → config default → zh-TW
         guild_locale = self.bot.i18n.resolve_locale(
@@ -187,13 +214,16 @@ class ScheduleManagerCog(commands.Cog):
         try:
             for attempt in range(len(delays) + 1):
                 try:
-                    result = await send_daily_challenge(
-                        bot=self.bot,
-                        channel_id=channel_id,
-                        role_id=role_id,
-                        guild_locale=guild_locale,
-                        daily_source=source,
-                    )
+                    send_kwargs: dict = {
+                        "bot": self.bot,
+                        "channel_id": channel_id,
+                        "role_id": role_id,
+                        "guild_locale": guild_locale,
+                        "daily_source": source,
+                    }
+                    if expected_version is not None:
+                        send_kwargs["expected_push_version"] = expected_version
+                    result = await send_daily_challenge(**send_kwargs)
                     if result:
                         self.logger.info(
                             "Sent daily challenge for server %s, source %s: %s",

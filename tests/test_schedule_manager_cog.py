@@ -269,3 +269,112 @@ async def test_removing_source_cancels_inflight_delivery_and_keeps_peer_sources(
     release_peer.set()
     await peer_task
     assert sent_sources == ["0x3f"]
+
+
+@pytest.mark.asyncio
+async def test_schedule_version_and_cleared_role_abort_stale_job(tmp_path, monkeypatch):
+    import logging
+    from types import SimpleNamespace
+
+    from bot.utils import ui_helpers
+    from bot.utils.database import SettingsDatabaseManager
+
+    db = SettingsDatabaseManager(tmp_path / "schedule_version.db")
+    assert db.set_daily_push(123, "sheep", 456, role_id=789, post_time="08:00", timezone="UTC") is True
+    push, version = db.get_daily_push_with_version(123, "sheep")
+    assert push is not None and version is not None
+
+    added_jobs = []
+
+    class _DummyScheduler:
+        def get_job(self, _job_id):
+            return None
+
+        def get_jobs(self):
+            return []
+
+        def remove_job(self, _job_id):
+            return None
+
+        def add_job(self, func, trigger, args=None, kwargs=None, id=None, **_extra):
+            added_jobs.append({"func": func, "args": args, "kwargs": kwargs, "id": id})
+
+    class _DummyChannel:
+        def __init__(self):
+            self.id = 456
+            self.guild = SimpleNamespace(id=123)
+            self.sent = []
+
+        async def send(self, *args, **kwargs):
+            self.sent.append((args, kwargs))
+
+    channel = _DummyChannel()
+
+    class _DummyBot:
+        def __init__(self):
+            self.db = db
+            self.config = SimpleNamespace(default_locale="en-US")
+            self.i18n = SimpleNamespace(
+                resolve_locale=lambda **_kw: "en-US",
+                t=lambda key, *_a, **_kw: key,
+            )
+
+        def get_channel(self, channel_id):
+            return channel if channel_id == 456 else None
+
+    bot = _DummyBot()
+    cog = schedule_module.ScheduleManagerCog.__new__(schedule_module.ScheduleManagerCog)
+    cog.bot = bot
+    cog.logger = logging.getLogger("test_schedule_version")
+    cog.scheduler = _DummyScheduler()
+    cog._active_source_tasks = {}
+
+    await cog.add_server_schedule(push)
+    assert len(added_jobs) == 1
+    assert added_jobs[0]["kwargs"] == {"expected_version": version}
+
+    # Case 1: role_id cleared before already-submitted job starts (same row, version unchanged)
+    assert db.set_daily_push(123, "sheep", 456, role_id=None, post_time="08:00", timezone="UTC") is True
+    called_send = []
+
+    async def fake_send_daily_challenge(*args, **kwargs):
+        called_send.append((args, kwargs))
+
+    monkeypatch.setattr(schedule_module, "send_daily_challenge", fake_send_daily_challenge)
+    await cog.send_daily_challenge_job(*added_jobs[0]["args"], **added_jobs[0]["kwargs"])
+    assert called_send == []
+    assert channel.sent == []
+
+    # Case 2: version changes mid-flight inside ui_helpers.send_daily_challenge before channel.send
+    assert db.set_daily_push(123, "sheep", 456, role_id=789, post_time="08:00", timezone="UTC") is True
+    _, version_v2 = db.get_daily_push_with_version(123, "sheep")
+    assert version_v2 is not None
+
+    async def fake_get_daily_payload(*_args, **_kwargs):
+        # Mutate push version while daily fetch is in flight
+        assert db.delete_daily_push(123, "sheep") is True
+        assert db.set_daily_push(123, "sheep", 456, role_id=789, post_time="08:00", timezone="UTC") is True
+        problem = {
+            "id": "demo-1",
+            "source": "sheep",
+            "slug": "demo-problem",
+            "title": "Demo",
+            "title_cn": "",
+            "link": "https://example.com",
+            "difficulty": "Medium",
+            "ac_rate": 50.0,
+            "rating": 1500,
+            "tags": [],
+            "date": "2026-06-04",
+        }
+        return {
+            "challenge_info": problem,
+            "problems": [problem],
+            "history_problems": [],
+            "resolved_date": "2026-06-04",
+            "daily_source": "sheep",
+        }
+
+    monkeypatch.setattr(ui_helpers, "get_daily_payload", fake_get_daily_payload)
+    await ui_helpers.send_daily_challenge(bot, 456, 789, daily_source="sheep", expected_push_version=version_v2)
+    assert channel.sent == []

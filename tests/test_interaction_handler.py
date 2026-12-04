@@ -614,5 +614,77 @@ async def test_config_remove_rejects_recreated_push_and_formats_expired_source(t
     assert "source:sheep remove:True" in click_expired.response.send_message.await_args.args[0]
 
 
+@pytest.mark.asyncio
+async def test_remove_confirm_sqlite_error_and_unversioned_rejection(tmp_path, monkeypatch):
+    import sqlite3
+
+    from bot.utils.database import SettingsDatabaseManager
+
+    db_path = tmp_path / "remove_confirm.db"
+    db = SettingsDatabaseManager(db_path)
+    assert db.set_daily_push(123, "sheep", 456) is True
+    _, version = db.get_daily_push_with_version(123, "sheep")
+    assert version is not None
+
+    bot = AsyncMock()
+    bot.db = db
+    bot.config = AsyncMock()
+    bot.config.default_locale = "en-US"
+    bot.reschedule_daily_challenge = AsyncMock()
+    bot.i18n = AsyncMock()
+    bot.i18n.resolve_locale = lambda **_kw: "en-US"
+    bot.i18n.t = lambda key, *_a, **_kw: key
+
+    handler = interaction_handler_module.InteractionHandlerCog(bot)
+    monkeypatch.setattr(interaction_handler_module.time, "time", lambda: 100)
+
+    guild = AsyncMock(spec=discord.Guild)
+    guild.id = 123
+    user = AsyncMock(spec=discord.Member)
+    user.id = 456
+    user.guild_permissions = discord.Permissions(manage_guild=True)
+
+    # 5-part unversioned custom_id is rejected when real SettingsDatabaseManager is used
+    unversioned_click = AsyncMock(spec=discord.Interaction)
+    unversioned_click.type = discord.InteractionType.component
+    unversioned_click.guild = guild
+    unversioned_click.guild_locale = None
+    unversioned_click.locale = discord.Locale.american_english
+    unversioned_click.user = user
+    unversioned_click.response = AsyncMock()
+    unversioned_click.data = {"custom_id": "config_remove_confirm|123|456|200|sheep"}
+
+    await handler.on_interaction(unversioned_click)
+    assert unversioned_click.response.send_message.await_args.args[0] == "errors.remove.invalid_action"
+    assert db.get_daily_push(123, "sheep") is not None
+
+    # SQLite trigger abort surfaces errors.remove.error instead of errors.remove.stale
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """
+        CREATE TRIGGER abort_push_delete
+        BEFORE DELETE ON daily_push_settings
+        BEGIN
+            SELECT RAISE(ABORT, 'blocked');
+        END;
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    versioned_click = AsyncMock(spec=discord.Interaction)
+    versioned_click.type = discord.InteractionType.component
+    versioned_click.guild = guild
+    versioned_click.guild_locale = None
+    versioned_click.locale = discord.Locale.american_english
+    versioned_click.user = user
+    versioned_click.response = AsyncMock()
+    versioned_click.data = {"custom_id": f"config_remove_confirm|123|456|200|sheep|{version}"}
+
+    await handler.on_interaction(versioned_click)
+    assert versioned_click.response.send_message.await_args.args[0] == "errors.remove.error"
+    assert db.get_daily_push(123, "sheep") is not None
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

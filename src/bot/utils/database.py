@@ -150,7 +150,11 @@ class SettingsDatabaseManager:
             preserved_pushes: list[tuple] = []
             if self._table_exists(connection, "daily_push_settings"):
                 preserved_columns = self._table_columns(connection, "daily_push_settings")
-                version_expr = "version" if "version" in preserved_columns else "lower(hex(randomblob(6)))"
+                version_expr = (
+                    "COALESCE(NULLIF(version, ''), lower(hex(randomblob(6))))"
+                    if "version" in preserved_columns
+                    else "lower(hex(randomblob(6)))"
+                )
                 preserved_pushes = connection.execute(
                     f"""
                     SELECT
@@ -345,18 +349,24 @@ class SettingsDatabaseManager:
             "timezone": row[5],
         }
 
-    def get_daily_push_version(self, server_id: int, source: str) -> str | None:
+    def get_daily_push_with_version(self, server_id: int, source: str) -> tuple[dict | None, str | None]:
         validate_daily_push_source(source)
         with self._connect() as connection:
             row = connection.execute(
                 """
-                SELECT version
+                SELECT server_id, source, channel_id, role_id, post_time, timezone, version
                 FROM daily_push_settings
                 WHERE server_id = ? AND source = ?
                 """,
                 (server_id, source),
             ).fetchone()
-        return row[0] if row and row[0] else None
+        if not row:
+            return None, None
+        return self._push_from_row(row[:6]), (row[6] or None)
+
+    def get_daily_push_version(self, server_id: int, source: str) -> str | None:
+        _, version = self.get_daily_push_with_version(server_id, source)
+        return version
 
     def get_daily_push(self, server_id: int, source: str) -> dict | None:
         validate_daily_push_source(source)
@@ -438,16 +448,25 @@ class SettingsDatabaseManager:
             logger.error("Error setting daily push: %s", exc)
             return False
 
-    def delete_daily_push(self, server_id: int, source: str, expected_version: str | None = None) -> bool:
+    def delete_daily_push_checked(self, server_id: int, source: str, expected_version: str) -> str:
         validate_daily_push_source(source)
         try:
             with self._connect() as connection:
-                if expected_version is not None:
-                    cursor = connection.execute(
-                        "DELETE FROM daily_push_settings WHERE server_id = ? AND source = ? AND version = ?",
-                        (server_id, source, expected_version),
-                    )
-                    return cursor.rowcount > 0
+                cursor = connection.execute(
+                    "DELETE FROM daily_push_settings WHERE server_id = ? AND source = ? AND version = ?",
+                    (server_id, source, expected_version),
+                )
+                return "deleted" if cursor.rowcount > 0 else "stale"
+        except sqlite3.Error as exc:
+            logger.error("Error deleting daily push: %s", exc)
+            return "error"
+
+    def delete_daily_push(self, server_id: int, source: str, expected_version: str | None = None) -> bool:
+        validate_daily_push_source(source)
+        if expected_version is not None:
+            return self.delete_daily_push_checked(server_id, source, expected_version) == "deleted"
+        try:
+            with self._connect() as connection:
                 connection.execute(
                     "DELETE FROM daily_push_settings WHERE server_id = ? AND source = ?",
                     (server_id, source),

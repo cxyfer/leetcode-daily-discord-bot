@@ -269,3 +269,31 @@ async def test_first_setup_required_message_preserves_selected_source(locale):
     sent = interaction.response.send_message.await_args.args[0]
     assert "source:sheep" in sent
     assert "{source}" not in sent
+
+
+@pytest.mark.asyncio
+async def test_noop_push_config_with_language_update_skips_reschedule_and_version_bump(tmp_path):
+    from bot.utils.database import SettingsDatabaseManager
+
+    db = SettingsDatabaseManager(tmp_path / "noop_config.db")
+    assert (
+        db.set_daily_push_and_language(
+            123, "sheep", 456, role_id=None, post_time="08:00", timezone="UTC", language="zh-TW"
+        )
+        is True
+    )
+    _, version_before = db.get_daily_push_with_version(123, "sheep")
+    assert version_before is not None
+
+    bot = _make_bot()
+    bot.db = db
+    bot.i18n = I18nService(locales_dir=Path(__file__).resolve().parents[1] / "src" / "bot" / "i18n" / "locales")
+    interaction = _make_interaction()
+
+    # Re-sending identical time while changing language must update language without rescheduling or changing version
+    await _invoke_config(SlashCommandsCog(bot), interaction, source="sheep", post_time="08:00", language="en-US")
+
+    _, version_after = db.get_daily_push_with_version(123, "sheep")
+    assert version_after == version_before
+    assert db.get_server_settings(123)["language"] == "en-US"
+    bot.reschedule_daily_challenge.assert_not_awaited()

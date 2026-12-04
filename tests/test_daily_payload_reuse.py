@@ -602,3 +602,63 @@ async def test_inflight_separates_manual_domain_from_scheduled_source_but_shares
     assert scheduled_payload["daily_source"] == "leetcode.com"
     assert manual_payload["daily_source"] == "leetcode.com"
     assert await get_daily_payload(bot, domain="com", date_str="2026-06-03") is manual_payload
+
+
+@pytest.mark.asyncio
+async def test_concurrent_manual_and_scheduled_leetcode_share_history_fetches():
+    expected_history_dates = ui_helpers.generate_history_dates("2026-06-03")
+    assert len(expected_history_dates) > 0
+
+    bot = _make_bot()
+    primary_calls = []
+    history_calls = []
+    manual_primary_started = asyncio.Event()
+    release_manual_primary = asyncio.Event()
+    history_started = asyncio.Event()
+    release_history = asyncio.Event()
+
+    async def fake_get_daily(domain="com", date_str=None, *, date=None, source=None):
+        effective_date = date if date is not None else date_str
+        if effective_date == "2026-06-03":
+            primary_calls.append(("get_daily", domain, effective_date, source))
+            if len(primary_calls) == 1:
+                manual_primary_started.set()
+                await release_manual_primary.wait()
+            return _daily_response(date=effective_date, domain=domain)
+
+        history_calls.append((domain, effective_date))
+        if effective_date == expected_history_dates[0]:
+            history_started.set()
+            await release_history.wait()
+        return _daily_response(date=effective_date, domain=domain)
+
+    async def fake_get_daily_by_source(source, date_str=None):
+        primary_calls.append(("get_daily_by_source", source, date_str))
+        return _daily_response(date=date_str or "2026-06-03", domain="com")
+
+    bot.api = SimpleNamespace(
+        get_daily=AsyncMock(side_effect=fake_get_daily),
+        get_daily_by_source=AsyncMock(side_effect=fake_get_daily_by_source),
+    )
+
+    manual_task = asyncio.create_task(get_daily_payload(bot, domain="com", date_str="2026-06-03"))
+    await manual_primary_started.wait()
+    scheduled_task = asyncio.create_task(
+        get_daily_payload(bot, domain="com", date_str="2026-06-03", source="leetcode.com", prefer_get_daily=True)
+    )
+
+    # Let scheduled finish its primary call and enter _fetch_daily_history first, then release manual
+    await history_started.wait()
+    release_manual_primary.set()
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    release_history.set()
+
+    manual_payload, scheduled_payload = await asyncio.gather(manual_task, scheduled_task)
+
+    assert len(primary_calls) == 2
+    assert len(history_calls) == len(expected_history_dates)
+    assert manual_payload["daily_source"] == "leetcode.com"
+    assert scheduled_payload["daily_source"] == "leetcode.com"
+    assert len(manual_payload["history_problems"]) == len(expected_history_dates)
+    assert len(scheduled_payload["history_problems"]) == len(expected_history_dates)

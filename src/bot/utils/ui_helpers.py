@@ -1065,8 +1065,33 @@ def _prune_expired_daily_payloads(
         cache.pop(key, None)
 
 
+def _get_daily_history_state(
+    bot: Any,
+) -> tuple[
+    dict[tuple[str, str], tuple[float, List[Dict[str, Any]]]], dict[tuple[str, str], asyncio.Task], asyncio.Lock
+]:
+    cache = getattr(bot, "_daily_history_cache", None)
+    if cache is None:
+        cache = {}
+        setattr(bot, "_daily_history_cache", cache)
+
+    in_flight = getattr(bot, "_daily_history_in_flight", None)
+    if in_flight is None:
+        in_flight = {}
+        setattr(bot, "_daily_history_in_flight", in_flight)
+
+    lock = getattr(bot, "_daily_history_lock", None)
+    running_loop = asyncio.get_running_loop()
+    if lock is None or getattr(bot, "_daily_history_lock_loop", None) is not running_loop:
+        lock = asyncio.Lock()
+        setattr(bot, "_daily_history_lock", lock)
+        setattr(bot, "_daily_history_lock_loop", running_loop)
+
+    return cache, in_flight, lock
+
+
 async def _fetch_daily_history(bot: Any, domain: str, anchor_date: str) -> List[Dict[str, Any]]:
-    """Fetch daily challenge history for the same day in previous years."""
+    """Fetch daily challenge history for the same day in previous years, deduplicated per (domain, anchor_date)."""
     try:
         history_dates = generate_history_dates(anchor_date)
     except Exception:
@@ -1074,22 +1099,55 @@ async def _fetch_daily_history(bot: Any, domain: str, anchor_date: str) -> List[
     if not history_dates:
         return []
 
-    sem = asyncio.Semaphore(5)
+    history_key = (domain, anchor_date)
+    cache, in_flight, lock = _get_daily_history_state(bot)
 
-    async def fetch_one(d: str):
-        async with sem:
-            try:
-                return await bot.api.get_daily(domain, d)
-            except Exception:
-                return None
+    async def fetch_history_work() -> List[Dict[str, Any]]:
+        sem = asyncio.Semaphore(5)
 
-    results = await asyncio.gather(*[fetch_one(d) for d in history_dates])
-    history_problems = []
-    for requested_date, response in zip(history_dates, results):
-        problem = _get_primary_daily_problem(response)
-        if problem:
-            problem.setdefault("date", requested_date)
-            history_problems.append(problem)
+        async def fetch_one(d: str):
+            async with sem:
+                try:
+                    return await bot.api.get_daily(domain, d)
+                except Exception:
+                    return None
+
+        try:
+            results = await asyncio.gather(*[fetch_one(d) for d in history_dates])
+            history_problems = []
+            for requested_date, response in zip(history_dates, results):
+                problem = _get_primary_daily_problem(response)
+                if problem:
+                    problem.setdefault("date", requested_date)
+                    history_problems.append(problem)
+            return history_problems
+        finally:
+            current_task = asyncio.current_task()
+            async with lock:
+                if in_flight.get(history_key) is current_task:
+                    in_flight.pop(history_key, None)
+
+    async with lock:
+        now = time.monotonic()
+        _prune_expired_daily_payloads(cache, now)
+
+        cached = cache.get(history_key)
+        if cached:
+            return cached[1]
+
+        task = in_flight.get(history_key)
+        if task is not None and task.done():
+            in_flight.pop(history_key, None)
+            task = None
+        if task is None:
+            task = asyncio.create_task(fetch_history_work())
+            in_flight[history_key] = task
+
+    history_problems = await asyncio.shield(task)
+    async with lock:
+        inserted_at = time.monotonic()
+        _prune_expired_daily_payloads(cache, inserted_at)
+        cache[history_key] = (inserted_at, history_problems)
     return history_problems
 
 
@@ -1232,6 +1290,7 @@ async def send_daily_challenge(
     guild_locale: str = None,
     date_str: str | None = None,
     daily_source: str | None = None,
+    expected_push_version: str | None = None,
 ):
     """Fetches and sends the daily challenge via API."""
     if interaction:
@@ -1344,14 +1403,26 @@ async def send_daily_challenge(
                 ):
                     current_push = db.get_daily_push(guild_id, active_source)
                     if current_push is None or (
-                        isinstance(current_push, dict) and current_push.get("channel_id") != channel_id
+                        isinstance(current_push, dict)
+                        and (current_push.get("channel_id") != channel_id or current_push.get("role_id") != role_id)
                     ):
                         logger.info(
-                            "Skipping daily delivery for guild %s, source %s: push was removed or channel changed",
+                            "Skipping daily delivery for guild %s, source %s: push was removed or changed",
                             guild_id,
                             active_source,
                         )
                         return None
+                    if expected_push_version is not None and callable(getattr(db, "get_daily_push_version", None)):
+                        live_version = db.get_daily_push_version(guild_id, active_source)
+                        if live_version is None or (
+                            isinstance(live_version, str) and live_version != expected_push_version
+                        ):
+                            logger.info(
+                                "Skipping stale daily delivery for guild %s, source %s: push version changed",
+                                guild_id,
+                                active_source,
+                            )
+                            return None
                 content_msg = ""
                 if role_id:
                     role = target_channel.guild.get_role(role_id)

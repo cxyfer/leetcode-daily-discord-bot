@@ -391,3 +391,87 @@ def test_delete_daily_push_rejects_same_second_identical_recreate_and_upgrades_m
     assert recreated_version is not None and recreated_version != old_version
     assert manager.delete_daily_push(1, "sheep", expected_version=old_version) is False
     assert manager.get_daily_push(1, "sheep")["channel_id"] == 123
+
+
+def test_mixed_schema_migration_backfills_empty_existing_version(tmp_path):
+    db_path = tmp_path / "mixed_empty_version.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """
+        CREATE TABLE server_settings (
+            server_id INTEGER PRIMARY KEY,
+            language TEXT DEFAULT 'zh-TW',
+            channel_id INTEGER,
+            role_id INTEGER,
+            post_time TEXT DEFAULT '08:00',
+            timezone TEXT DEFAULT 'Asia/Taipei',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE daily_push_settings (
+            server_id INTEGER NOT NULL,
+            source TEXT NOT NULL,
+            channel_id INTEGER NOT NULL,
+            role_id INTEGER,
+            post_time TEXT NOT NULL DEFAULT '08:00',
+            timezone TEXT NOT NULL DEFAULT 'Asia/Taipei',
+            version TEXT NOT NULL DEFAULT '',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (server_id, source)
+        )
+        """
+    )
+    conn.execute(
+        "INSERT INTO server_settings (server_id, language, channel_id, post_time, timezone) "
+        "VALUES (1, 'en-US', 111, '09:00', 'UTC')"
+    )
+    conn.execute(
+        "INSERT INTO daily_push_settings (server_id, source, channel_id, post_time, timezone, version) "
+        "VALUES (1, 'sheep', 555, '10:00', 'UTC', '')"
+    )
+    conn.commit()
+    conn.close()
+
+    manager = SettingsDatabaseManager(db_path)
+    push, version = manager.get_daily_push_with_version(1, "sheep")
+    assert push is not None
+    assert push["channel_id"] == 555
+    assert isinstance(version, str) and len(version) > 0
+    assert manager.delete_daily_push_checked(1, "sheep", version) == "deleted"
+
+
+def test_delete_daily_push_checked_distinguishes_error_from_stale(tmp_path):
+    db_path = tmp_path / "delete_error.db"
+    manager = SettingsDatabaseManager(db_path)
+    assert manager.set_daily_push(1, "sheep", 123) is True
+    push, version = manager.get_daily_push_with_version(1, "sheep")
+    assert push is not None and version is not None
+
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """
+        CREATE TRIGGER block_daily_push_delete
+        BEFORE DELETE ON daily_push_settings
+        BEGIN
+            SELECT RAISE(ABORT, 'delete blocked for test');
+        END;
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    assert manager.delete_daily_push_checked(1, "sheep", version) == "error"
+    assert manager.get_daily_push(1, "sheep") is not None
+
+    conn = sqlite3.connect(db_path)
+    conn.execute("DROP TRIGGER block_daily_push_delete")
+    conn.commit()
+    conn.close()
+
+    assert manager.delete_daily_push_checked(1, "sheep", "wrong-version") == "stale"
+    assert manager.delete_daily_push_checked(1, "sheep", version) == "deleted"
