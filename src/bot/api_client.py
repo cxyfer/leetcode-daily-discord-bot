@@ -22,6 +22,12 @@ class ApiProcessingError(Exception):
         super().__init__(detail)
 
 
+class ApiIngestionRequiredError(Exception):
+    def __init__(self, detail: str = "Resource requires scheduled or manual ingestion"):
+        self.detail = detail
+        super().__init__(detail)
+
+
 class ApiNetworkError(Exception):
     def __init__(self, detail: str, *, is_timeout: bool = False):
         self.detail = detail
@@ -110,7 +116,16 @@ class OjApiClient:
         if status == 404 and not is_similar_path:
             return None
         if status == 202:
-            detail = await self._parse_detail(resp)
+            try:
+                body = await resp.json()
+            except Exception:
+                raise ApiProcessingError("Invalid response body")
+            detail = self._detail_from_body(body)
+            if isinstance(body, dict):
+                resp_status = body.get("status")
+                job_started = body.get("job_started")
+                if resp_status == "ingestion_required" or (job_started is False and resp_status != "fetching"):
+                    raise ApiIngestionRequiredError(detail)
             raise ApiProcessingError(detail)
         if status == 429:
             retry_after = float(resp.headers.get("Retry-After", 5))
@@ -125,10 +140,19 @@ class OjApiClient:
         raise ApiError(status, detail)
 
     @staticmethod
+    def _detail_from_body(body: object) -> str:
+        if isinstance(body, dict):
+            for key in ("detail", "title", "message"):
+                value = body.get(key)
+                if value is not None and value != "":
+                    return str(value)
+        return str(body)
+
+    @staticmethod
     async def _parse_detail(resp: aiohttp.ClientResponse) -> str:
         try:
             body = await resp.json()
-            return body.get("detail", body.get("title", str(body)))
+            return OjApiClient._detail_from_body(body)
         except Exception:
             return "Invalid response body"
 
@@ -190,6 +214,12 @@ class OjApiClient:
         if response is None:
             return None
         return self._normalize_daily_response(response, domain)
+
+    async def get_daily_by_source(self, source: str, date: str | None = None) -> dict | None:
+        params = {"source": source}
+        if date:
+            params["date"] = date
+        return await self._request("GET", "daily", params=params)
 
     async def resolve(self, query: str) -> dict | None:
         return await self._request("GET", f"resolve/{quote(query, safe='')}")
