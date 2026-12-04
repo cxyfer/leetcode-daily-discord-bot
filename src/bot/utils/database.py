@@ -124,14 +124,19 @@ class SettingsDatabaseManager:
             )
 
     def _migrate_legacy_server_settings(self, connection: sqlite3.Connection) -> None:
-        legacy_columns = self._table_columns(connection, "server_settings")
-        legacy_count = connection.execute("SELECT COUNT(*) FROM server_settings").fetchone()[0]
-
-        def column_or_default(column: str, default_sql: str) -> str:
-            return f'COALESCE("{column}", {default_sql})' if column in legacy_columns else default_sql
-
         connection.execute("BEGIN IMMEDIATE")
         try:
+            # Re-check inside BEGIN IMMEDIATE in case a concurrent startup already migrated the DB.
+            if not self._has_legacy_server_settings(connection):
+                connection.rollback()
+                return
+
+            legacy_columns = self._table_columns(connection, "server_settings")
+            legacy_count = connection.execute("SELECT COUNT(*) FROM server_settings").fetchone()[0]
+
+            def column_or_default(column: str, default_sql: str) -> str:
+                return f'COALESCE("{column}", {default_sql})' if column in legacy_columns else default_sql
+
             # Drop any pre-existing push table before renaming server_settings so SQLite does
             # not retarget its foreign key to legacy_server_settings.
             preserved_pushes: list[tuple] = []
@@ -240,6 +245,54 @@ class SettingsDatabaseManager:
             return True
         except sqlite3.Error as exc:
             logger.error("Error setting server language: %s", exc)
+            return False
+
+    def set_daily_push_and_language(
+        self,
+        server_id: int,
+        source: str,
+        channel_id: int,
+        role_id: int | None = None,
+        post_time: str = "00:00",
+        timezone: str = "UTC",
+        language: str | None = None,
+    ) -> bool:
+        validate_daily_push_source(source)
+        try:
+            with self._connect() as connection:
+                if language is not None:
+                    connection.execute(
+                        """
+                        INSERT INTO server_settings (server_id, language)
+                        VALUES (?, ?)
+                        ON CONFLICT(server_id) DO UPDATE SET
+                            language = excluded.language,
+                            updated_at = CURRENT_TIMESTAMP
+                        """,
+                        (server_id, language),
+                    )
+                else:
+                    connection.execute(
+                        "INSERT OR IGNORE INTO server_settings (server_id) VALUES (?)",
+                        (server_id,),
+                    )
+                connection.execute(
+                    """
+                    INSERT INTO daily_push_settings
+                        (server_id, source, channel_id, role_id, post_time, timezone)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(server_id, source) DO UPDATE SET
+                        channel_id = excluded.channel_id,
+                        role_id = excluded.role_id,
+                        post_time = excluded.post_time,
+                        timezone = excluded.timezone,
+                        updated_at = CURRENT_TIMESTAMP
+                    """,
+                    (server_id, source, channel_id, role_id, post_time, timezone),
+                )
+            return True
+        except sqlite3.Error as exc:
+            logger.error("Error updating daily push and language for %s/%s: %s", server_id, source, exc)
             return False
 
     @staticmethod

@@ -135,7 +135,7 @@ def get_select_expressions(
 
 
 def copy_legacy_daily_push_settings(conn: sqlite3.Connection) -> bool:
-    if table_exists(conn, "old", "daily_push_settings"):
+    if not table_exists(conn, "old", "server_settings"):
         return False
 
     legacy_columns = set(get_table_columns(conn, "old", "server_settings"))
@@ -143,19 +143,44 @@ def copy_legacy_daily_push_settings(conn: sqlite3.Connection) -> bool:
     if not required_columns.issubset(legacy_columns):
         return False
 
-    created_at_col = "created_at" if "created_at" in legacy_columns else "CURRENT_TIMESTAMP"
-    updated_at_col = "updated_at" if "updated_at" in legacy_columns else "CURRENT_TIMESTAMP"
+    created_at_col = (
+        "COALESCE(created_at, CURRENT_TIMESTAMP)" if "created_at" in legacy_columns else "CURRENT_TIMESTAMP"
+    )
+    updated_at_col = (
+        "COALESCE(updated_at, CURRENT_TIMESTAMP)" if "updated_at" in legacy_columns else "CURRENT_TIMESTAMP"
+    )
 
     conn.execute(
         f"""
-        INSERT INTO main.daily_push_settings
+        INSERT OR IGNORE INTO main.daily_push_settings
             (server_id, source, channel_id, role_id, post_time, timezone, created_at, updated_at)
         SELECT
-            server_id, 'leetcode.com', channel_id, role_id, post_time, timezone,
-            {created_at_col}, {updated_at_col}
+            server_id,
+            'leetcode.com',
+            channel_id,
+            role_id,
+            COALESCE(post_time, '00:00'),
+            COALESCE(timezone, 'UTC'),
+            {created_at_col},
+            {updated_at_col}
         FROM old.server_settings
         """
     )
+
+    legacy_count = conn.execute("SELECT COUNT(*) FROM old.server_settings").fetchone()[0]
+    migrated_count = conn.execute(
+        """
+        SELECT COUNT(*)
+        FROM old.server_settings AS legacy
+        JOIN main.server_settings AS guild ON guild.server_id = legacy.server_id
+        JOIN main.daily_push_settings AS push
+            ON push.server_id = legacy.server_id AND push.source = 'leetcode.com'
+        """
+    ).fetchone()[0]
+    if migrated_count != legacy_count:
+        raise RuntimeError(
+            f"Legacy daily push cleanup migration failed: expected={legacy_count}, migrated={migrated_count}"
+        )
     return True
 
 
@@ -164,6 +189,7 @@ def rebuild_database(db_path: Path, init_script_path: Path, temp_db_path: Path) 
     copied_tables: list[str] = []
 
     with sqlite3.connect(temp_db_path) as conn:
+        conn.execute("PRAGMA foreign_keys = ON")
         conn.executescript(init_sql)
         conn.execute("ATTACH DATABASE ? AS old", (str(db_path),))
 
@@ -186,7 +212,7 @@ def rebuild_database(db_path: Path, init_script_path: Path, temp_db_path: Path) 
             )
             copied_tables.append(table_name)
 
-        if copy_legacy_daily_push_settings(conn):
+        if copy_legacy_daily_push_settings(conn) and "daily_push_settings" not in copied_tables:
             copied_tables.append("daily_push_settings")
 
     return copied_tables

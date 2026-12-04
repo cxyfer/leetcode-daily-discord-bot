@@ -177,3 +177,102 @@ async def test_scheduled_source_delivery_propagates_not_found():
 
     with pytest.raises(ApiDailyNotFoundError, match="0x3f"):
         await send_daily_challenge(bot=bot, channel_id=123, daily_source="0x3f", guild_locale="zh-TW")
+
+
+@pytest.mark.asyncio
+async def test_api_client_get_daily_source_leetcode_normalizes_v04_flat_payload():
+    client = OjApiClient("https://example.test/api/v1")
+    client._request = AsyncMock(return_value={"date": "2026-06-09", "domain": "com", "id": "1", "title": "Two Sum"})
+
+    normalized = await client.get_daily(source="leetcode.com")
+
+    assert normalized == {
+        "date": "2026-06-09",
+        "source": "leetcode.com",
+        "problems": [{"id": "1", "title": "Two Sum", "source": "leetcode"}],
+    }
+
+
+@pytest.mark.asyncio
+async def test_shared_inflight_404_semantics_match_for_manual_and_scheduled():
+    import asyncio
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def get_daily(*_args, **_kwargs):
+        started.set()
+        await release.wait()
+        raise ApiDailyNotFoundError("sheep", "2026-06-07")
+
+    bot, _ = _bot_with_daily({})
+    bot.api.get_daily = AsyncMock(side_effect=get_daily)
+    bot.api.get_daily_by_source = AsyncMock(return_value=None)
+
+    scheduled_task = asyncio.create_task(
+        send_daily_challenge(bot=bot, channel_id=123, date_str="2026-06-07", daily_source="sheep")
+    )
+    await started.wait()
+    manual_task = asyncio.create_task(get_daily_payload(bot, source="sheep", date_str="2026-06-07"))
+    release.set()
+
+    manual_result = await manual_task
+    assert manual_result is None
+    with pytest.raises(ApiDailyNotFoundError):
+        await scheduled_task
+
+
+@pytest.mark.asyncio
+async def test_leetcode_source_push_preserves_history_lookup(monkeypatch):
+    today_problem = {
+        "id": "1",
+        "source": "leetcode",
+        "slug": "two-sum",
+        "title": "Two Sum",
+        "difficulty": "Easy",
+        "link": "https://leetcode.com/problems/two-sum/",
+    }
+    history_problem = {
+        "id": "2",
+        "source": "leetcode",
+        "slug": "add-two-numbers",
+        "title": "Add Two Numbers",
+        "difficulty": "Medium",
+        "link": "https://leetcode.com/problems/add-two-numbers/",
+        "date": "2025-06-09",
+    }
+
+    async def get_daily(*args, source=None, **_kwargs):
+        if source == "leetcode.com":
+            return {"date": "2026-06-09", "source": "leetcode.com", "problems": [today_problem]}
+        return {"date": args[1], "source": "leetcode.com", "problems": [history_problem]}
+
+    bot, channel = _bot_with_daily({})
+    bot.api.get_daily = AsyncMock(side_effect=get_daily)
+    monkeypatch.setattr(ui_helpers, "generate_history_dates", lambda _anchor: ["2025-06-09"])
+    embed_spy = AsyncMock(return_value=discord.Embed(title="Two Sum"))
+    monkeypatch.setattr(ui_helpers, "create_problem_embed", embed_spy)
+    monkeypatch.setattr(ui_helpers, "create_problem_view", AsyncMock(return_value=MagicMock()))
+
+    await send_daily_challenge(bot=bot, channel_id=123, daily_source="leetcode.com", guild_locale="zh-TW")
+
+    assert embed_spy.await_args.kwargs["history_problems"] == [history_problem]
+    assert embed_spy.await_args.kwargs["footer_text"] is None
+    channel.send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_single_problem_additional_source_push_uses_localized_daily_footer(monkeypatch):
+    problem = _problem("1A", "A")
+    daily = {"date": "2026-06-09", "source": "sheep", "problems": [problem]}
+    bot, _ = _bot_with_daily(daily)
+    bot.i18n.t = MagicMock(
+        side_effect=lambda key, locale, **kwargs: f"{locale}:{key}:{kwargs.get('source')}:{kwargs.get('date')}"
+    )
+    embed_spy = AsyncMock(return_value=discord.Embed(title="A"))
+    monkeypatch.setattr(ui_helpers, "create_problem_embed", embed_spy)
+    monkeypatch.setattr(ui_helpers, "create_problem_view", AsyncMock(return_value=MagicMock()))
+
+    await send_daily_challenge(bot=bot, channel_id=123, daily_source="sheep", guild_locale="zh-TW")
+
+    assert embed_spy.await_args.kwargs["footer_text"] == "zh-TW:daily_extra.daily_footer:Sheep:2026-06-09"

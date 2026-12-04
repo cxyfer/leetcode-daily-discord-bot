@@ -1102,18 +1102,24 @@ async def _fetch_daily_payload(
     source: str | None = None,
     prefer_get_daily: bool = False,
 ) -> dict[str, Any] | None:
-    if source is not None:
-        if prefer_get_daily or getattr(bot.api, "get_daily_by_source", None) is None:
-            if date_str:
-                daily_response = await bot.api.get_daily(date=date_str, source=source)
+    is_leetcode_source = source is None or source in {"leetcode.com", "leetcode.cn"}
+    effective_domain = "cn" if source == "leetcode.cn" else domain
+
+    try:
+        if source is not None:
+            if prefer_get_daily or getattr(bot.api, "get_daily_by_source", None) is None:
+                if date_str:
+                    daily_response = await bot.api.get_daily(date=date_str, source=source)
+                else:
+                    daily_response = await bot.api.get_daily(source=source)
             else:
-                daily_response = await bot.api.get_daily(source=source)
+                daily_response = await bot.api.get_daily_by_source(source, date_str)
+        elif date_str:
+            daily_response = await bot.api.get_daily(domain, date_str)
         else:
-            daily_response = await bot.api.get_daily_by_source(source, date_str)
-    elif date_str:
-        daily_response = await bot.api.get_daily(domain, date_str)
-    else:
-        daily_response = await bot.api.get_daily(domain)
+            daily_response = await bot.api.get_daily(domain)
+    except ApiDailyNotFoundError:
+        return None
 
     problems = _get_daily_problems(daily_response)
     if not problems:
@@ -1134,7 +1140,7 @@ async def _fetch_daily_payload(
         return None
 
     resolved_date = daily_response.get("date") or date_str or fallback_date
-    if source is not None:
+    if not is_leetcode_source:
         return {
             "challenge_info": problems[0],
             "problems": problems,
@@ -1143,13 +1149,13 @@ async def _fetch_daily_payload(
             "daily_source": daily_response.get("source") or source,
         }
 
-    history_problems = await _fetch_daily_history(bot, domain, resolved_date)
+    history_problems = await _fetch_daily_history(bot, effective_domain, resolved_date)
     return {
         "challenge_info": problems[0],
         "problems": problems,
         "history_problems": history_problems,
         "resolved_date": resolved_date,
-        "daily_source": daily_response.get("source") or f"leetcode.{domain}",
+        "daily_source": daily_response.get("source") or f"leetcode.{effective_domain}",
     }
 
 
@@ -1161,8 +1167,10 @@ async def get_daily_payload(
     source: str | None = None,
     prefer_get_daily: bool = False,
 ) -> dict[str, Any] | None:
-    target_key = f"source:{source}" if source is not None else f"domain:{domain}"
-    fallback_timezone = pytz.timezone("Asia/Taipei") if source in {"sheep", "0x3f"} else pytz.UTC
+    is_leetcode_source = source is None or source in {"leetcode.com", "leetcode.cn"}
+    effective_domain = "cn" if source == "leetcode.cn" else domain
+    target_key = f"domain:{effective_domain}" if is_leetcode_source else f"source:{source}"
+    fallback_timezone = pytz.timezone("Asia/Taipei") if not is_leetcode_source else pytz.UTC
     fallback_date = datetime.now(fallback_timezone).strftime("%Y-%m-%d")
     cache_key = (target_key, date_str or f"{_CURRENT_DAILY_PAYLOAD_KEY}:{fallback_date}")
     cache, in_flight, lock = _get_daily_payload_state(bot)
@@ -1247,8 +1255,15 @@ async def send_daily_challenge(
             source=daily_source,
             prefer_get_daily=bool(daily_source),
         )
-        if not payload or not payload.get("challenge_info"):
+        if payload is None:
+            if daily_source and not interaction:
+                raise ApiDailyNotFoundError(daily_source, date_str)
             logger.error("No daily challenge for domain %s, source %s", domain, daily_source)
+            if interaction:
+                await interaction.followup.send(i18n.t("ui.embed.not_found", locale), ephemeral=ephemeral)
+            return None
+        if not payload.get("challenge_info"):
+            logger.error("Empty daily challenge payload for domain %s, source %s", domain, daily_source)
             if interaction:
                 await interaction.followup.send(i18n.t("ui.embed.not_found", locale), ephemeral=ephemeral)
             return None
@@ -1289,14 +1304,25 @@ async def send_daily_challenge(
                     )
                 return None
         else:
+            footer_text = None
+            resolved_date = date_str or payload.get("resolved_date")
+            if daily_source and daily_source not in {"leetcode.com", "leetcode.cn"}:
+                resolved_source_label = DAILY_PUSH_SOURCE_LABELS.get(daily_source, daily_source)
+                footer_text = i18n.t(
+                    "daily_extra.daily_footer",
+                    locale,
+                    source=resolved_source_label,
+                    date=resolved_date or "",
+                )
             embed = await create_problem_embed(
                 problem_info=challenge_info,
                 bot=bot,
                 domain=domain,
                 is_daily=True,
-                date_str=date_str or payload.get("resolved_date"),
+                date_str=resolved_date,
                 history_problems=payload["history_problems"],
                 locale=locale,
+                footer_text=footer_text,
             )
             view = await create_problem_view(problem_info=challenge_info, bot=bot, domain=domain, locale=locale)
 

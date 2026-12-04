@@ -282,3 +282,67 @@ def test_cleanup_runtime_db_converts_legacy_server_settings_without_timestamps(t
 
     assert push_row[:6] == (456, "leetcode.com", 789, None, "09:00", "UTC")
     assert push_row[6] is not None and push_row[7] is not None
+
+
+def test_cleanup_runtime_db_preserves_mixed_schema_pushes_and_coalesces_null_fields(tmp_path, cleanup_runtime_module):
+    db_path = tmp_path / "mixed-legacy.sqlite"
+    temp_db_path = tmp_path / "mixed-legacy.cleanup-tmp.sqlite"
+
+    with sqlite3.connect(db_path) as connection:
+        connection.execute(
+            """
+            CREATE TABLE server_settings (
+                server_id INTEGER PRIMARY KEY,
+                channel_id INTEGER NOT NULL,
+                role_id INTEGER,
+                post_time TEXT,
+                timezone TEXT,
+                language TEXT NOT NULL DEFAULT 'zh-TW'
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE daily_push_settings (
+                server_id INTEGER NOT NULL,
+                source TEXT NOT NULL CHECK (source IN ('leetcode.com', 'sheep', '0x3f')),
+                channel_id INTEGER NOT NULL,
+                role_id INTEGER,
+                post_time TEXT NOT NULL DEFAULT '00:00',
+                timezone TEXT NOT NULL DEFAULT 'UTC',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (server_id, source)
+            )
+            """
+        )
+        connection.execute(
+            "INSERT INTO server_settings (server_id, channel_id, role_id, post_time, timezone, language) "
+            "VALUES (100, 1001, NULL, NULL, NULL, 'en-US')"
+        )
+        connection.execute(
+            "INSERT INTO daily_push_settings (server_id, source, channel_id, post_time, timezone) "
+            "VALUES (100, 'sheep', 2002, '10:00', 'Asia/Taipei')"
+        )
+
+    copied_tables = cleanup_runtime_module.rebuild_database(
+        db_path,
+        INIT_SCHEMA_PATH,
+        temp_db_path,
+    )
+
+    assert "daily_push_settings" in copied_tables
+    with sqlite3.connect(temp_db_path) as connection:
+        rows = connection.execute(
+            """
+            SELECT server_id, source, channel_id, post_time, timezone
+            FROM daily_push_settings
+            WHERE server_id = 100
+            ORDER BY source
+            """
+        ).fetchall()
+
+    assert rows == [
+        (100, "leetcode.com", 1001, "00:00", "UTC"),
+        (100, "sheep", 2002, "10:00", "Asia/Taipei"),
+    ]

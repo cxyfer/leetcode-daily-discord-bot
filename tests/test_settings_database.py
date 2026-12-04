@@ -233,3 +233,58 @@ def test_connect_closes_sqlite_connection_after_context_exit(tmp_path):
 
     with pytest.raises(sqlite3.ProgrammingError, match="closed"):
         connection.execute("SELECT 1")
+
+
+def test_concurrent_legacy_database_startup_skips_redundant_migration(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, Event
+
+    db_path = tmp_path / "concurrent-legacy.sqlite"
+    _create_legacy_database(db_path)
+
+    both_detected = Barrier(2)
+    first_committed = Event()
+
+    class FirstStart(SettingsDatabaseManager):
+        def _migrate_legacy_server_settings(self, connection):
+            both_detected.wait(timeout=5)
+            super()._migrate_legacy_server_settings(connection)
+            first_committed.set()
+
+    class SecondStart(SettingsDatabaseManager):
+        def _migrate_legacy_server_settings(self, connection):
+            both_detected.wait(timeout=5)
+            assert first_committed.wait(timeout=5)
+            super()._migrate_legacy_server_settings(connection)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(FirstStart, db_path)
+        second = pool.submit(SecondStart, db_path)
+        first_manager = first.result(timeout=10)
+        second_manager = second.result(timeout=10)
+
+    assert first_manager.get_daily_push(1, "leetcode.com")["channel_id"] == 101
+    assert second_manager.get_daily_push(2, "leetcode.com")["channel_id"] == 102
+
+
+def test_set_daily_push_and_language_rolls_back_atomically_on_failure(tmp_path):
+    manager = SettingsDatabaseManager(tmp_path / "atomic.sqlite")
+    assert manager.set_daily_push_and_language(1, "leetcode.com", 100, language="zh-TW")
+
+    # Violate CHECK constraint on source to force failure after language update check
+    with pytest.raises(ValueError):
+        manager.set_daily_push_and_language(1, "bad-source", 999, language="en-US")
+
+    assert manager.get_server_settings(1) == {"server_id": 1, "language": "zh-TW"}
+    assert manager.get_daily_push(1, "leetcode.com")["channel_id"] == 100
+
+    # Also test SQLite-level failure inside the transaction after server_settings upsert
+    with sqlite3.connect(manager.db_path) as conn:
+        conn.execute(
+            "CREATE TRIGGER abort_push_update BEFORE UPDATE ON daily_push_settings "
+            "BEGIN SELECT RAISE(ABORT, 'forced failure'); END;"
+        )
+
+    assert manager.set_daily_push_and_language(1, "leetcode.com", 999, language="en-US") is False
+    assert manager.get_server_settings(1) == {"server_id": 1, "language": "zh-TW"}
+    assert manager.get_daily_push(1, "leetcode.com")["channel_id"] == 100

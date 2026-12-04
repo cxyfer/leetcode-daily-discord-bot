@@ -1,3 +1,4 @@
+import sqlite3
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -6,6 +7,7 @@ import pytest
 
 from bot.cogs import slash_commands_cog as slash_module
 from bot.cogs.slash_commands_cog import SlashCommandsCog
+from bot.utils.database import SettingsDatabaseManager
 from bot.utils.ui_helpers import create_settings_embed
 
 
@@ -209,3 +211,31 @@ async def test_remove_builds_source_specific_confirmation_under_custom_id_limit(
         "config_remove_cancel|123|9999999999999999999|10000000179|0x3f",
     ]
     assert max(map(len, custom_ids)) <= 100
+
+
+@pytest.mark.asyncio
+async def test_config_updates_push_and_language_atomically_with_rollback(tmp_path):
+    db = SettingsDatabaseManager(tmp_path / "config-atomic.sqlite")
+    assert db.set_daily_push_and_language(123, "leetcode.com", 100, language="zh-TW")
+
+    with sqlite3.connect(db.db_path) as conn:
+        conn.execute(
+            "CREATE TRIGGER abort_push_update BEFORE UPDATE ON daily_push_settings "
+            "BEGIN SELECT RAISE(ABORT, 'forced failure'); END;"
+        )
+
+    bot = _make_bot(settings={"server_id": 123, "language": "zh-TW"}, pushes=[_push("leetcode.com")])
+    bot.db = db
+    interaction = _make_interaction()
+
+    await _invoke_config(
+        SlashCommandsCog(bot),
+        interaction,
+        channel=SimpleNamespace(id=999),
+        language="en-US",
+    )
+
+    assert interaction.response.send_message.await_args.args[0].startswith("errors.config.settings_error")
+    bot.reschedule_daily_challenge.assert_not_awaited()
+    assert db.get_daily_push(123, "leetcode.com")["channel_id"] == 100
+    assert db.get_server_settings(123)["language"] == "zh-TW"

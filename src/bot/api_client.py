@@ -230,6 +230,9 @@ class OjApiClient:
         if source:
             if response is None:
                 raise ApiDailyNotFoundError(source, date)
+            if source in {"leetcode.com", "leetcode.cn"}:
+                lc_domain = "cn" if source == "leetcode.cn" else "com"
+                return self._normalize_daily_response(response, lc_domain)
             return response
         if response is None:
             return None

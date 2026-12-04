@@ -848,7 +848,6 @@ class SlashCommandsCog(commands.Cog):
                 return
 
         selected_source = source or DEFAULT_DAILY_PUSH_SOURCE
-        push_success = True
         if push_update_requested:
             current_push = self.bot.db.get_daily_push(server_id, selected_source)
             if not current_push and not channel:
@@ -875,17 +874,29 @@ class SlashCommandsCog(commands.Cog):
             if timezone is not None:
                 base["timezone"] = timezone
 
-            push_success = self.bot.db.set_daily_push(
-                server_id,
-                selected_source,
-                base["channel_id"],
-                base["role_id"],
-                base["post_time"],
-                base["timezone"],
-            )
+            if language:
+                update_success = self.bot.db.set_daily_push_and_language(
+                    server_id,
+                    selected_source,
+                    base["channel_id"],
+                    base["role_id"],
+                    base["post_time"],
+                    base["timezone"],
+                    language=language,
+                )
+            else:
+                update_success = self.bot.db.set_daily_push(
+                    server_id,
+                    selected_source,
+                    base["channel_id"],
+                    base["role_id"],
+                    base["post_time"],
+                    base["timezone"],
+                )
+        else:
+            update_success = self.bot.db.set_server_language(server_id, language) if language else True
 
-        language_success = self.bot.db.set_server_language(server_id, language) if language else True
-        if not push_success or not language_success:
+        if not update_success:
             await interaction.response.send_message(i18n.t("errors.config.settings_error", locale), ephemeral=True)
             return
 
