@@ -2,6 +2,7 @@
   "errors": {
     "api": {
       "processing": "⏳ 数据准备中，请稍后重试。",
+      "ingestion_required": "⚙️ 此每日题库来源需要服务器端配置或手动导入数据（例如缺少 Token），当前未启动后台抓取。",
       "network": "🔌 API 连接失败，请稍后重试。",
       "rate_limit": "⏱️ 请求频率过高，请稍后重试。",
       "generic": "❌ 查询失败，请稍后重试。"
@@ -146,6 +147,23 @@
   "daily": {
     "error": "发送每日挑战时发生错误：{error}"
   },
+  "daily_extra": {
+    "sources": {
+      "sheep": "Sheep（小羊）",
+      "0x3f": "0x3f（灵茶山艾府）"
+    },
+    "not_found_for_date": "找不到 {source} 在 {date} 的每日挑战数据。",
+    "not_found_today": "找不到 {source} 今日的每日挑战数据。",
+    "empty": "{source} 的每日挑战数据没有包含任何题目。",
+    "too_many_problems": "{source} 每日挑战共返回 {count} 题，超过 Discord 总览最多 {limit} 个按钮的上限。",
+    "invalid_payload": "无法安全显示 {source} 每日挑战，部分题目来源或编号缺失或不符合 Discord 按钮格式限制。",
+    "embed_too_large": "{source} 每日挑战总览内容超过 Discord Embed 长度上限，无法完整显示。",
+    "overview_title": "📅 {source_label} 每日挑战（共 {count} 题）",
+    "overview_title_with_date": "📅 {source_label} 每日挑战 · {date}（共 {count} 题）",
+    "overview_footer": "📅 {source_label} 每日挑战",
+    "daily_footer": "📅 {source_label} 每日挑战 | {date}",
+    "error": "获取额外每日挑战时发生错误：{error}"
+  },
   "commands": {
     "daily": {
       "description": "获取 LeetCode 每日挑战 (LCUS)",
@@ -155,6 +173,12 @@
     "daily_cn": {
       "description": "获取 LeetCode 每日挑战 (LCCN)",
       "date": "查询指定日期的每日挑战 (YYYY-MM-DD 格式)，不填则为今天，最早为 2020-04-01",
+      "public": "是否公开显示回复 (默认为私密回复)"
+    },
+    "daily_extra": {
+      "description": "获取额外每日挑战 (Sheep / 0x3f)",
+      "source": "选择额外每日挑战来源 (Sheep 或 0x3f)",
+      "date": "查询指定日期的每日挑战 (YYYY-MM-DD 格式)，不填则为今天",
       "public": "是否公开显示回复 (默认为私密回复)"
     },
     "problem": {

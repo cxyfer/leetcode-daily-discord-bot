@@ -2,6 +2,7 @@
   "errors": {
     "api": {
       "processing": "⏳ Data is being prepared, please try again later.",
+      "ingestion_required": "⚙️ This daily source requires server-side configuration or manual ingestion (e.g., missing token); no background fetch was started.",
       "network": "🔌 API connection failed, please try again later.",
       "rate_limit": "⏱️ Rate limit exceeded, please try again later.",
       "generic": "❌ Query failed, please try again later."
@@ -146,6 +147,23 @@
   "daily": {
     "error": "Error sending daily challenge: {error}"
   },
+  "daily_extra": {
+    "sources": {
+      "sheep": "Sheep",
+      "0x3f": "0x3f"
+    },
+    "not_found_for_date": "No {source} daily challenge found for {date}.",
+    "not_found_today": "No {source} daily challenge found for today.",
+    "empty": "The {source} daily payload contained no problems.",
+    "too_many_problems": "The {source} daily challenge returned {count} problems, exceeding Discord's {limit}-button overview limit.",
+    "invalid_payload": "Cannot render the {source} daily challenge safely because some problem identifiers are missing or invalid for Discord buttons.",
+    "embed_too_large": "The {source} daily challenge overview exceeds Discord embed length limits and cannot be displayed.",
+    "overview_title": "📅 {source_label} Daily ({count} problems)",
+    "overview_title_with_date": "📅 {source_label} Daily · {date} ({count} problems)",
+    "overview_footer": "📅 {source_label} Daily Challenge",
+    "daily_footer": "📅 {source_label} Daily | {date}",
+    "error": "Error fetching extra daily challenge: {error}"
+  },
   "commands": {
     "daily": {
       "description": "Get LeetCode Daily Challenge (LCUS)",
@@ -155,6 +173,12 @@
     "daily_cn": {
       "description": "Get LeetCode Daily Challenge (LCCN)",
       "date": "Query daily challenge for a specific date (YYYY-MM-DD), defaults to today, earliest 2020-04-01",
+      "public": "Whether to show the reply publicly (default: private)"
+    },
+    "daily_extra": {
+      "description": "Get additional daily challenges (Sheep / 0x3f)",
+      "source": "Additional daily source (Sheep or 0x3f)",
+      "date": "Query daily challenge for a specific date (YYYY-MM-DD), defaults to today",
       "public": "Whether to show the reply publicly (default: private)"
     },
     "problem": {
