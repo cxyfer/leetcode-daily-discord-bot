@@ -8,7 +8,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from discord.ext import commands
 
-from bot.api_client import ApiDailyNotFoundError, ApiProcessingError, ApiRateLimitError
+from bot.api_client import ApiDailyNotFoundError, ApiIngestionRequiredError, ApiProcessingError, ApiRateLimitError
 from bot.utils.config import DEFAULT_POST_TIME, DEFAULT_TIMEZONE, parse_timezone
 from bot.utils.daily_sources import DAILY_PUSH_SOURCE_LABELS, validate_daily_push_source
 from bot.utils.logger import get_scheduler_logger
@@ -200,6 +200,14 @@ class ScheduleManagerCog(commands.Cog):
                     return
                 except ApiDailyNotFoundError:
                     self.logger.info("Server %s, source %s: no daily challenge available", server_id, source)
+                    return
+                except ApiIngestionRequiredError as e:
+                    self.logger.warning(
+                        "Server %s, source %s: upstream requires ingestion/token configuration (%s), skipping",
+                        server_id,
+                        source,
+                        e,
+                    )
                     return
                 except ApiProcessingError:
                     if attempt < len(delays):

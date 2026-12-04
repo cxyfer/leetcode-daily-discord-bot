@@ -15,7 +15,14 @@ from typing import Any, Dict, List, Optional
 import discord
 import pytz
 
-from bot.api_client import ApiDailyNotFoundError, ApiError, ApiNetworkError, ApiProcessingError, ApiRateLimitError
+from bot.api_client import (
+    ApiDailyNotFoundError,
+    ApiError,
+    ApiIngestionRequiredError,
+    ApiNetworkError,
+    ApiProcessingError,
+    ApiRateLimitError,
+)
 from bot.i18n import I18nService
 from bot.leetcode import generate_history_dates
 
@@ -36,6 +43,7 @@ from .ui_constants import (
     MAX_BUTTON_CUSTOM_ID_LENGTH,
     MAX_BUTTON_LABEL_LENGTH,
     MAX_DAILY_SIMILAR_FIELD_LENGTH,
+    MAX_EMBED_LENGTH,
     MAX_FIELD_LENGTH,
     MAX_PROBLEMS_PER_OVERVIEW,
     MAX_SIMILAR_RESULT_DETAIL_BUTTONS,
@@ -87,7 +95,7 @@ async def send_api_error(
 
     Args:
         interaction: The Discord interaction
-        error_kind: One of 'processing', 'network', 'rate_limit', 'generic'
+        error_kind: One of 'processing', 'ingestion_required', 'network', 'rate_limit', 'generic'
         bot: Bot instance with i18n service
         ephemeral: Whether the message should be ephemeral
     """
@@ -317,6 +325,7 @@ def _is_safe_problem_button_segment(value: Any, *, max_length: int | None = None
 
 # Custom ID formats
 PROBLEM_CUSTOM_ID_FMT = "problem|{source}|{pid}|{action}"
+PROBLEM_DETAIL_ACTIONS = ("view", "desc", "translate", "inspire", "similar")
 
 
 def _normalize_problem_button_segments(source: Any, problem_id: Any) -> tuple[str, str]:
@@ -329,17 +338,53 @@ def _build_problem_custom_id(source: Any, problem_id: Any, action: str) -> str:
     return PROBLEM_CUSTOM_ID_FMT.format(source=normalized_source, pid=normalized_problem_id, action=action)
 
 
-def _can_create_similar_result_view(results: List[Dict[str, Any]], *, was_truncated: bool) -> bool:
+def is_embed_within_limits(embed: discord.Embed) -> bool:
+    """Check whether an embed fits within Discord total and per-element length limits."""
+    footer_text = (embed.footer.text if embed.footer else None) or ""
+    author_name = (embed.author.name if embed.author else None) or ""
     return (
-        bool(results)
-        and not was_truncated
-        and len(results) <= MAX_SIMILAR_RESULT_DETAIL_BUTTONS
-        and all(
-            _is_safe_problem_button_segment(item.get("source"))
-            and _is_safe_problem_button_segment(item.get("id"), max_length=MAX_BUTTON_LABEL_LENGTH)
-            and len(_build_problem_custom_id(item.get("source"), item.get("id"), "view")) <= MAX_BUTTON_CUSTOM_ID_LENGTH
-            for item in results
-        )
+        len(embed) <= MAX_EMBED_LENGTH
+        and len(embed.title or "") <= 256
+        and len(embed.description or "") <= 4096
+        and len(embed.fields) <= 25
+        and len(footer_text) <= 2048
+        and len(author_name) <= 256
+        and all(len(field.name or "") <= 256 and len(field.value or "") <= MAX_FIELD_LENGTH for field in embed.fields)
+    )
+
+
+def _can_create_problem_detail_view(
+    problems: List[Dict[str, Any]],
+    *,
+    max_items: int,
+    was_truncated: bool = False,
+    default_source: str | None = None,
+) -> bool:
+    if was_truncated or not isinstance(problems, (list, tuple)) or not (1 <= len(problems) <= max_items):
+        return False
+
+    for item in problems:
+        if not isinstance(item, dict):
+            return False
+        source = item.get("source", default_source) if default_source is not None else item.get("source")
+        problem_id = item.get("id")
+        if not (
+            _is_safe_problem_button_segment(source)
+            and _is_safe_problem_button_segment(problem_id, max_length=MAX_BUTTON_LABEL_LENGTH)
+            and all(
+                len(_build_problem_custom_id(source, problem_id, action)) <= MAX_BUTTON_CUSTOM_ID_LENGTH
+                for action in PROBLEM_DETAIL_ACTIONS
+            )
+        ):
+            return False
+    return True
+
+
+def _can_create_similar_result_view(results: List[Dict[str, Any]], *, was_truncated: bool) -> bool:
+    return _can_create_problem_detail_view(
+        results,
+        max_items=MAX_SIMILAR_RESULT_DETAIL_BUTTONS,
+        was_truncated=was_truncated,
     )
 
 
@@ -736,6 +781,7 @@ def create_problems_overview_embed(
     footer_icon_url: Optional[str] = LEETCODE_LOGO_URL,
     bot: Any = None,
     locale: str = "zh-TW",
+    footer_text: Optional[str] = None,
 ) -> discord.Embed:
     """Create an overview embed showing all problems with basic info in user-provided order"""
     i18n = bot.i18n if bot else None
@@ -799,33 +845,46 @@ def create_problems_overview_embed(
             inline=False,
         )
 
-    footer_text = (
+    resolved_footer_text = footer_text or (
         i18n.t("ui.embed.problems_overview", locale, source_label=source_label)
         if i18n
         else f"📋 {source_label} Problems Overview"
     )
     if footer_icon_url:
-        embed.set_footer(text=footer_text, icon_url=footer_icon_url)
+        embed.set_footer(text=resolved_footer_text, icon_url=footer_icon_url)
     else:
-        embed.set_footer(text=footer_text)
+        embed.set_footer(text=resolved_footer_text)
     embed.timestamp = datetime.now(timezone.utc)
 
     return embed
 
 
-def create_problems_overview_view(problems: List[Dict[str, Any]], domain: str) -> discord.ui.View:
+def create_problems_overview_view(
+    problems: List[Dict[str, Any]],
+    domain: str,
+    *,
+    default_source: str | None = "leetcode",
+) -> discord.ui.View | None:
     """Create a view with buttons for each problem"""
+    if not _can_create_problem_detail_view(
+        problems,
+        max_items=MAX_PROBLEMS_PER_OVERVIEW,
+        default_source=default_source,
+    ):
+        return None
+
     view = discord.ui.View()
 
-    for i, problem in enumerate(problems[:MAX_PROBLEMS_PER_OVERVIEW]):
-        emoji = get_problem_emoji(problem)
-        source = problem.get("source", "leetcode")
+    for i, problem in enumerate(problems):
+        raw_source = problem.get("source", default_source) if default_source is not None else problem.get("source")
+        source, pid = _normalize_problem_button_segments(raw_source, problem["id"])
+        emoji = get_source_difficulty_emoji(source, problem.get("difficulty"))
 
         button = discord.ui.Button(
             style=discord.ButtonStyle.secondary,
-            label=f"{problem['id']}",
+            label=pid,
             emoji=emoji,
-            custom_id=_build_problem_custom_id(source, problem["id"], "view"),
+            custom_id=PROBLEM_CUSTOM_ID_FMT.format(source=source, pid=pid, action="view"),
             row=i // 5,
         )
         view.add_item(button)
@@ -946,6 +1005,32 @@ _DAILY_PAYLOAD_CACHE_TTL_SECONDS = 60
 _CURRENT_DAILY_PAYLOAD_KEY = "__current__"
 
 
+def _get_daily_problems(response: dict[str, Any] | None) -> list[dict[str, Any]] | None:
+    if not response or not isinstance(response, dict):
+        return None
+    raw_problems = response.get("problems")
+    if not isinstance(raw_problems, list) or not raw_problems:
+        return None
+    if not all(isinstance(item, dict) for item in raw_problems):
+        return None
+
+    date_value = response.get("date")
+    problems: list[dict[str, Any]] = []
+    for item in raw_problems:
+        problem = dict(item)
+        if date_value:
+            problem["date"] = date_value
+        problems.append(problem)
+    return problems
+
+
+def _get_primary_daily_problem(response: dict[str, Any] | None) -> dict[str, Any] | None:
+    problems = _get_daily_problems(response)
+    if not problems:
+        return None
+    return problems[0]
+
+
 def _get_daily_payload_state(
     bot: Any,
 ) -> tuple[dict[tuple[str, str], tuple[float, dict[str, Any]]], dict[tuple[str, str], asyncio.Task], asyncio.Lock]:
@@ -1000,20 +1085,12 @@ async def _fetch_daily_history(bot: Any, domain: str, anchor_date: str) -> List[
 
     results = await asyncio.gather(*[fetch_one(d) for d in history_dates])
     history_problems = []
-    for result in results:
-        problems = _get_daily_problems(result)
-        if problems:
-            history_problems.append(problems[0])
+    for requested_date, response in zip(history_dates, results):
+        problem = _get_primary_daily_problem(response)
+        if problem:
+            problem.setdefault("date", requested_date)
+            history_problems.append(problem)
     return history_problems
-
-
-def _get_daily_problems(daily_info: dict[str, Any] | None) -> list[dict[str, Any]]:
-    if not daily_info:
-        return []
-    problems = daily_info.get("problems")
-    if isinstance(problems, list):
-        return [problem for problem in problems if isinstance(problem, dict)]
-    return [daily_info]
 
 
 async def _fetch_daily_payload(
@@ -1021,30 +1098,58 @@ async def _fetch_daily_payload(
     domain: str,
     date_str: str | None,
     fallback_date: str,
-    source: str | None,
+    *,
+    source: str | None = None,
+    prefer_get_daily: bool = False,
 ) -> dict[str, Any] | None:
-    if source:
-        if date_str:
-            daily_info = await bot.api.get_daily(date=date_str, source=source)
+    if source is not None:
+        if prefer_get_daily or getattr(bot.api, "get_daily_by_source", None) is None:
+            if date_str:
+                daily_response = await bot.api.get_daily(date=date_str, source=source)
+            else:
+                daily_response = await bot.api.get_daily(source=source)
         else:
-            daily_info = await bot.api.get_daily(source=source)
+            daily_response = await bot.api.get_daily_by_source(source, date_str)
     elif date_str:
-        daily_info = await bot.api.get_daily(domain, date_str)
+        daily_response = await bot.api.get_daily(domain, date_str)
     else:
-        daily_info = await bot.api.get_daily(domain)
-    problems = _get_daily_problems(daily_info)
+        daily_response = await bot.api.get_daily(domain)
+
+    problems = _get_daily_problems(daily_response)
     if not problems:
+        if (
+            source is not None
+            and isinstance(daily_response, dict)
+            and isinstance(daily_response.get("problems"), list)
+            and len(daily_response["problems"]) == 0
+        ):
+            resolved_date = daily_response.get("date") or date_str or fallback_date
+            return {
+                "challenge_info": None,
+                "problems": [],
+                "history_problems": [],
+                "resolved_date": resolved_date,
+                "daily_source": daily_response.get("source") or source,
+            }
         return None
 
-    challenge_info = problems[0]
-    history_anchor = daily_info.get("date") or challenge_info.get("date") or date_str or fallback_date
-    history_problems = [] if source else await _fetch_daily_history(bot, domain, history_anchor)
+    resolved_date = daily_response.get("date") or date_str or fallback_date
+    if source is not None:
+        return {
+            "challenge_info": problems[0],
+            "problems": problems,
+            "history_problems": [],
+            "resolved_date": resolved_date,
+            "daily_source": daily_response.get("source") or source,
+        }
+
+    history_problems = await _fetch_daily_history(bot, domain, resolved_date)
     return {
-        "challenge_info": challenge_info,
+        "challenge_info": problems[0],
         "problems": problems,
-        "daily_source": daily_info.get("source") or source,
         "history_problems": history_problems,
-        "resolved_date": history_anchor,
+        "resolved_date": resolved_date,
+        "daily_source": daily_response.get("source") or f"leetcode.{domain}",
     }
 
 
@@ -1054,15 +1159,24 @@ async def get_daily_payload(
     date_str: str | None = None,
     *,
     source: str | None = None,
+    prefer_get_daily: bool = False,
 ) -> dict[str, Any] | None:
-    fallback_date = datetime.now(pytz.UTC).strftime("%Y-%m-%d")
-    cache_namespace = source or domain
-    cache_key = (cache_namespace, date_str or f"{_CURRENT_DAILY_PAYLOAD_KEY}:{fallback_date}")
+    target_key = f"source:{source}" if source is not None else f"domain:{domain}"
+    fallback_timezone = pytz.timezone("Asia/Taipei") if source in {"sheep", "0x3f"} else pytz.UTC
+    fallback_date = datetime.now(fallback_timezone).strftime("%Y-%m-%d")
+    cache_key = (target_key, date_str or f"{_CURRENT_DAILY_PAYLOAD_KEY}:{fallback_date}")
     cache, in_flight, lock = _get_daily_payload_state(bot)
 
     async def fetch_and_cleanup() -> dict[str, Any] | None:
         try:
-            return await _fetch_daily_payload(bot, domain, date_str, fallback_date, source)
+            return await _fetch_daily_payload(
+                bot,
+                domain,
+                date_str,
+                fallback_date,
+                source=source,
+                prefer_get_daily=prefer_get_daily,
+            )
         finally:
             current_task = asyncio.current_task()
             async with lock:
@@ -1093,8 +1207,8 @@ async def get_daily_payload(
             _prune_expired_daily_payloads(cache, inserted_at)
             cache[cache_key] = (inserted_at, payload)
             actual_date = payload.get("resolved_date")
-            if actual_date and (date_str or payload["challenge_info"].get("date")):
-                cache[(cache_namespace, actual_date)] = (inserted_at, payload)
+            if actual_date and (date_str or (payload.get("challenge_info") or {}).get("date")):
+                cache[(target_key, actual_date)] = (inserted_at, payload)
     return payload
 
 
@@ -1126,8 +1240,14 @@ async def send_daily_challenge(
             channel_id,
         )
 
-        payload = await get_daily_payload(bot, domain, date_str, source=daily_source)
-        if not payload:
+        payload = await get_daily_payload(
+            bot,
+            domain,
+            date_str,
+            source=daily_source,
+            prefer_get_daily=bool(daily_source),
+        )
+        if not payload or not payload.get("challenge_info"):
             logger.error("No daily challenge for domain %s, source %s", domain, daily_source)
             if interaction:
                 await interaction.followup.send(i18n.t("ui.embed.not_found", locale), ephemeral=ephemeral)
@@ -1156,6 +1276,18 @@ async def send_daily_challenge(
                 locale=locale,
             )
             view = create_problems_overview_view(problems, domain)
+            if view is None or not is_embed_within_limits(embed):
+                logger.error(
+                    "Daily overview payload exceeded Discord limits for domain %s, source %s",
+                    domain,
+                    daily_source,
+                )
+                if interaction:
+                    await interaction.followup.send(
+                        i18n.t("daily_extra.payload_too_large", locale),
+                        ephemeral=ephemeral,
+                    )
+                return None
         else:
             embed = await create_problem_embed(
                 problem_info=challenge_info,
@@ -1197,6 +1329,12 @@ async def send_daily_challenge(
         logger.info("No daily challenge available for source %s", daily_source)
         if interaction:
             await interaction.followup.send(i18n.t("ui.embed.not_found", locale), ephemeral=ephemeral)
+            return None
+        raise
+    except ApiIngestionRequiredError:
+        logger.warning("Upstream requires ingestion for domain %s, source %s", domain, daily_source)
+        if interaction:
+            await send_api_error(interaction, "ingestion_required", bot, ephemeral=ephemeral)
             return None
         raise
     except (ApiProcessingError, ApiRateLimitError) as e:

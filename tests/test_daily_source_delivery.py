@@ -120,7 +120,8 @@ async def test_multi_problem_source_uses_existing_overview_helpers(monkeypatch):
 
     bot.api.get_daily.assert_awaited_once_with(source="sheep")
     create_overview_embed.assert_called_once()
-    create_overview_view.assert_called_once_with(daily["problems"], "com")
+    expected_problems = [{**problem, "date": "2026-06-09"} for problem in daily["problems"]]
+    create_overview_view.assert_called_once_with(expected_problems, "com")
     create_problem_embed.assert_not_awaited()
     channel.send.assert_awaited_once_with(content=None, embed=overview_embed, view=overview_view)
     assert result["id"] == "1A"

@@ -1,12 +1,19 @@
 import asyncio
 import re
 import time
+from datetime import datetime
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
-from bot.api_client import ApiError, ApiNetworkError, ApiProcessingError, ApiRateLimitError
+from bot.api_client import (
+    ApiError,
+    ApiIngestionRequiredError,
+    ApiNetworkError,
+    ApiProcessingError,
+    ApiRateLimitError,
+)
 from bot.utils.config import DEFAULT_POST_TIME, DEFAULT_TIMEZONE, parse_timezone
 from bot.utils.daily_sources import (
     DAILY_PUSH_SOURCE_LABELS,
@@ -14,6 +21,7 @@ from bot.utils.daily_sources import (
     validate_daily_push_source,
 )
 from bot.utils.logger import get_commands_logger
+from bot.utils.ui_constants import MAX_BUTTON_CUSTOM_ID_LENGTH, MAX_PROBLEMS_PER_OVERVIEW
 from bot.utils.ui_helpers import (
     _get_locale,
     create_problem_embed,
@@ -26,6 +34,7 @@ from bot.utils.ui_helpers import (
     get_daily_payload,
     get_source_label,
     get_source_logo_url,
+    is_embed_within_limits,
     send_api_error,
     send_daily_challenge,
 )
@@ -106,6 +115,228 @@ class SlashCommandsCog(commands.Cog):
         except Exception as e:
             self.logger.error("Error in daily command with date %s: %s", date, e, exc_info=True)
             await interaction.followup.send(i18n.t("daily.error", locale, error=e), ephemeral=not public)
+
+    # ── /daily_extra ──────────────────────────────────────────────────
+
+    @staticmethod
+    def _is_valid_daily_date(date: str) -> bool:
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", date):
+            return False
+        try:
+            datetime.strptime(date, "%Y-%m-%d")
+            return True
+        except ValueError:
+            return False
+
+    @staticmethod
+    def _is_valid_single_daily_extra_problem(problem: object) -> bool:
+        if not isinstance(problem, dict):
+            return False
+        source = problem.get("source")
+        pid = problem.get("id")
+        if source is None or pid is None:
+            return False
+        source_text = str(source).strip()
+        pid_text = str(pid).strip()
+        if not source_text or not pid_text or "|" in source_text or "|" in pid_text:
+            return False
+        if len(f"problem|{source_text}|{pid_text}|translate") > MAX_BUTTON_CUSTOM_ID_LENGTH:
+            return False
+        return bool(problem.get("title"))
+
+    def _get_daily_extra_source_label(self, source: str, locale: str) -> str:
+        if source in ("sheep", "0x3f"):
+            return self.bot.i18n.t(f"daily_extra.sources.{source}", locale)
+        return source
+
+    @app_commands.command(name="daily_extra", description=app_commands.locale_str("daily_extra.description"))
+    @app_commands.describe(
+        source=app_commands.locale_str("daily_extra.source"),
+        date=app_commands.locale_str("daily_extra.date"),
+        public=app_commands.locale_str("daily_extra.public"),
+    )
+    @app_commands.choices(
+        source=[
+            app_commands.Choice(name="Sheep", value="sheep"),
+            app_commands.Choice(name="0x3f", value="0x3f"),
+        ]
+    )
+    async def daily_extra_command(
+        self,
+        interaction: discord.Interaction,
+        source: str,
+        date: str | None = None,
+        public: bool = False,
+    ):
+        locale = _get_locale(self.bot, interaction)
+        i18n = self.bot.i18n
+
+        if date is not None and not self._is_valid_daily_date(date):
+            await interaction.response.send_message(
+                i18n.t("errors.validation.date_format", locale),
+                ephemeral=not public,
+            )
+            return
+
+        await interaction.response.defer(ephemeral=not public)
+
+        try:
+            payload = await get_daily_payload(self.bot, source=source, date_str=date)
+            if not payload:
+                source_label = self._get_daily_extra_source_label(source, locale)
+                if date:
+                    not_found_msg = i18n.t(
+                        "daily_extra.not_found_for_date",
+                        locale,
+                        source=source_label,
+                        date=date,
+                    )
+                else:
+                    not_found_msg = i18n.t("daily_extra.not_found_today", locale, source=source_label)
+                await interaction.followup.send(not_found_msg, ephemeral=not public)
+                return
+
+            daily_source = payload.get("daily_source") or source
+            source_label = self._get_daily_extra_source_label(daily_source, locale)
+            resolved_date = payload.get("resolved_date") or date or ""
+            problems = payload.get("problems")
+            if problems is None and isinstance(payload.get("challenge_info"), dict):
+                problems = [payload["challenge_info"]]
+
+            if not isinstance(problems, list) or not problems:
+                await interaction.followup.send(
+                    i18n.t("daily_extra.empty", locale, source=source_label),
+                    ephemeral=not public,
+                )
+                return
+
+            if len(problems) > MAX_PROBLEMS_PER_OVERVIEW:
+                await interaction.followup.send(
+                    i18n.t(
+                        "daily_extra.too_many_problems",
+                        locale,
+                        source=source_label,
+                        count=len(problems),
+                        limit=MAX_PROBLEMS_PER_OVERVIEW,
+                    ),
+                    ephemeral=not public,
+                )
+                return
+
+            if len(problems) == 1:
+                problem = problems[0]
+                if not self._is_valid_single_daily_extra_problem(problem):
+                    await interaction.followup.send(
+                        i18n.t("daily_extra.invalid_payload", locale, source=source_label),
+                        ephemeral=not public,
+                    )
+                    return
+
+                footer_text = (
+                    i18n.t("daily_extra.daily_footer", locale, source_label=source_label, date=resolved_date)
+                    if resolved_date
+                    else None
+                )
+                embed = await create_problem_embed(
+                    problem_info=problem,
+                    bot=self.bot,
+                    domain="com",
+                    is_daily=True,
+                    date_str=resolved_date or None,
+                    locale=locale,
+                    footer_text=footer_text,
+                )
+                if not is_embed_within_limits(embed):
+                    await interaction.followup.send(
+                        i18n.t("daily_extra.embed_too_large", locale, source=source_label),
+                        ephemeral=not public,
+                    )
+                    return
+
+                view = await create_problem_view(problem_info=problem, bot=self.bot, domain="com", locale=locale)
+                await interaction.followup.send(embed=embed, view=view, ephemeral=not public)
+                self.logger.info(
+                    "Sent daily_extra (%s, 1 problem) for %s to user %s",
+                    daily_source,
+                    resolved_date or "today",
+                    interaction.user.name,
+                )
+                return
+
+            view = create_problems_overview_view(problems, domain="com", default_source=None)
+            if view is None:
+                await interaction.followup.send(
+                    i18n.t("daily_extra.invalid_payload", locale, source=source_label),
+                    ephemeral=not public,
+                )
+                return
+
+            sources = {
+                problem.get("source") for problem in problems if isinstance(problem, dict) and problem.get("source")
+            }
+            footer_icon = get_source_logo_url(next(iter(sources))) if len(sources) == 1 else None
+            overview_title = (
+                i18n.t(
+                    "daily_extra.overview_title_with_date",
+                    locale,
+                    source_label=source_label,
+                    date=resolved_date,
+                    count=len(problems),
+                )
+                if resolved_date
+                else i18n.t(
+                    "daily_extra.overview_title",
+                    locale,
+                    source_label=source_label,
+                    count=len(problems),
+                )
+            )
+            footer_text = (
+                i18n.t("daily_extra.daily_footer", locale, source_label=source_label, date=resolved_date)
+                if resolved_date
+                else i18n.t("daily_extra.overview_footer", locale, source_label=source_label)
+            )
+            embed = create_problems_overview_embed(
+                problems,
+                "com",
+                title=overview_title,
+                source_label=source_label,
+                show_instructions=True,
+                footer_icon_url=footer_icon,
+                footer_text=footer_text,
+                bot=self.bot,
+                locale=locale,
+            )
+            if not is_embed_within_limits(embed):
+                await interaction.followup.send(
+                    i18n.t("daily_extra.embed_too_large", locale, source=source_label),
+                    ephemeral=not public,
+                )
+                return
+
+            await interaction.followup.send(embed=embed, view=view, ephemeral=not public)
+            self.logger.info(
+                "Sent daily_extra (%s, %d problems) for %s to user %s",
+                daily_source,
+                len(problems),
+                resolved_date or "today",
+                interaction.user.name,
+            )
+
+        except ApiIngestionRequiredError:
+            await send_api_error(interaction, "ingestion_required", self.bot, ephemeral=not public)
+        except ApiProcessingError:
+            await send_api_error(interaction, "processing", self.bot, ephemeral=not public)
+        except ApiNetworkError:
+            await send_api_error(interaction, "network", self.bot, ephemeral=not public)
+        except ApiRateLimitError:
+            await send_api_error(interaction, "rate_limit", self.bot, ephemeral=not public)
+        except ApiError as e:
+            self.logger.error("API error in daily_extra command: %s", e)
+            await send_api_error(interaction, "generic", self.bot, ephemeral=not public)
+        except Exception as e:
+            self.logger.error("Error in daily_extra command (%s, %s): %s", source, date, e, exc_info=True)
+            await interaction.followup.send(i18n.t("daily_extra.error", locale, error=e), ephemeral=not public)
 
     # ── /random ────────────────────────────────────────────────────────
 
