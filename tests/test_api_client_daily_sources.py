@@ -64,7 +64,6 @@ async def test_get_daily_by_source_without_date_returns_raw_envelope():
         "GET",
         "daily",
         params={"source": "sheep"},
-        timeout=aiohttp.ClientTimeout(total=25),
     )
 
 
@@ -85,7 +84,6 @@ async def test_get_daily_by_source_with_date_passes_date_param():
         "GET",
         "daily",
         params={"source": "0x3f", "date": "2026-06-02"},
-        timeout=aiohttp.ClientTimeout(total=25),
     )
 
 
@@ -101,7 +99,6 @@ async def test_get_daily_by_source_returns_none_on_404():
         "GET",
         "daily",
         params={"source": "0x3f", "date": "2026-06-06"},
-        timeout=aiohttp.ClientTimeout(total=25),
     )
 
 
@@ -214,13 +211,46 @@ async def test_http_202_invalid_json_raises_processing_error():
 
 
 @pytest.mark.asyncio
-async def test_source_daily_requests_reserve_at_least_25s_timeout_for_upstream_wait():
+async def test_manual_source_daily_requests_preserve_session_timeout():
     api = OjApiClient("https://example.test/api/v1", timeout=10)
     api._do_request = AsyncMock(return_value={"date": "2026-06-09", "source": "sheep", "problems": []})
 
     await api.get_daily(source="sheep")
 
     assert api._do_request.await_count == 1
+    assert "timeout" not in api._do_request.await_args.kwargs
+
+
+@pytest.mark.asyncio
+async def test_explicit_source_daily_timeout_override_is_forwarded():
+    api = OjApiClient("https://example.test/api/v1", timeout=10)
+    api._do_request = AsyncMock(return_value={"date": "2026-06-09", "source": "sheep", "problems": []})
+
+    await api.get_daily(source="sheep", timeout=25)
+
+    assert api._do_request.await_count == 1
     timeout = api._do_request.await_args.kwargs["timeout"]
     assert isinstance(timeout, aiohttp.ClientTimeout)
-    assert timeout.total >= 25
+    assert timeout.total == 25
+
+
+@pytest.mark.asyncio
+async def test_http_202_extracts_retry_after_from_body_or_header():
+    resp_body = _make_response(
+        202,
+        {"status": "fetching", "job_started": True, "retry_after": 30, "detail": "fetching upstream"},
+    )
+    api = _make_client_with_response(resp_body)
+    with pytest.raises(ApiProcessingError) as exc_info:
+        await api.get_daily_by_source("sheep")
+    assert exc_info.value.retry_after == 30.0
+
+    resp_header = _make_response(
+        202,
+        {"status": "fetching", "detail": "fetching upstream"},
+        headers={"Retry-After": "45"},
+    )
+    api_header = _make_client_with_response(resp_header)
+    with pytest.raises(ApiProcessingError) as exc_header:
+        await api_header.get_daily_by_source("0x3f")
+    assert exc_header.value.retry_after == 45.0

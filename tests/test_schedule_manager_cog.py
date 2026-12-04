@@ -378,3 +378,108 @@ async def test_schedule_version_and_cleared_role_abort_stale_job(tmp_path, monke
     monkeypatch.setattr(ui_helpers, "get_daily_payload", fake_get_daily_payload)
     await ui_helpers.send_daily_challenge(bot, 456, 789, daily_source="sheep", expected_push_version=version_v2)
     assert channel.sent == []
+
+
+@pytest.mark.asyncio
+async def test_send_daily_challenge_job_honors_processing_retry_after(monkeypatch):
+    import logging
+    from types import SimpleNamespace
+
+    sleep_calls = []
+
+    async def fake_sleep(seconds):
+        sleep_calls.append(seconds)
+
+    monkeypatch.setattr(schedule_module.asyncio, "sleep", fake_sleep)
+
+    attempts = 0
+
+    async def fake_send_daily_challenge(**_kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise ApiProcessingError("fetching upstream", retry_after=30)
+        return {"title": "Ready Problem"}
+
+    monkeypatch.setattr(schedule_module, "send_daily_challenge", fake_send_daily_challenge)
+
+    cog = schedule_module.ScheduleManagerCog.__new__(schedule_module.ScheduleManagerCog)
+    cog.bot = SimpleNamespace(
+        db=SimpleNamespace(),
+        config=SimpleNamespace(default_locale="en-US"),
+        i18n=SimpleNamespace(resolve_locale=lambda **_kw: "en-US"),
+    )
+    cog.logger = logging.getLogger("test_retry_after")
+    cog.scheduled_delivery_lock = asyncio.Lock()
+    cog.scheduled_deliveries_in_progress = set()
+    cog._active_source_tasks = {}
+
+    await cog.send_daily_challenge_job(123, "sheep", 456, 789, "UTC")
+
+    assert attempts == 2
+    assert len(sleep_calls) == 1
+    assert 30.0 <= sleep_calls[0] <= 30.5
+
+
+@pytest.mark.asyncio
+async def test_schedule_atomic_snapshot_prevents_stale_trigger_with_new_version(tmp_path):
+    import logging
+    from types import SimpleNamespace
+
+    from bot.utils.database import SettingsDatabaseManager
+
+    db = SettingsDatabaseManager(tmp_path / "atomic_schedule.db")
+    assert (
+        db.set_daily_push_and_language(
+            123, "sheep", 456, role_id=None, post_time="08:00", timezone="UTC", language="en-US"
+        )
+        is True
+    )
+    stale_snapshot = db.get_daily_push(123, "sheep")
+    assert stale_snapshot is not None
+    assert "version" not in stale_snapshot
+
+    # Simulate another SQLite connection updating post_time + version before scheduling runs
+    assert db.set_daily_push(123, "sheep", 456, role_id=None, post_time="10:00", timezone="UTC") is True
+    _, latest_version = db.get_daily_push_with_version(123, "sheep")
+    assert latest_version is not None
+
+    added_jobs = []
+
+    class _DummyScheduler:
+        running = True
+
+        def get_job(self, _job_id):
+            return None
+
+        def remove_all_jobs(self):
+            added_jobs.clear()
+
+        def remove_job(self, _job_id):
+            return None
+
+        def add_job(self, func, trigger, args=None, kwargs=None, id=None, **_extra):
+            added_jobs.append({"func": func, "trigger": trigger, "args": args, "kwargs": kwargs, "id": id})
+
+    cog = schedule_module.ScheduleManagerCog.__new__(schedule_module.ScheduleManagerCog)
+    cog.bot = SimpleNamespace(db=db)
+    cog.logger = logging.getLogger("test_atomic_schedule")
+    cog.scheduler = _DummyScheduler()
+    cog._active_source_tasks = {}
+
+    # Unversioned input triggers single atomic SQLite read so trigger matches latest_version (10:00, not 08:00)
+    await cog.add_server_schedule(stale_snapshot)
+    assert len(added_jobs) == 1
+    hour_field = next(f for f in added_jobs[0]["trigger"].fields if f.name == "hour")
+    assert str(hour_field) == "10"
+    assert added_jobs[0]["kwargs"] == {"expected_version": latest_version}
+
+    # initialize_schedules and reschedule_daily_challenge also fetch rows+version atomically
+    await cog.initialize_schedules()
+    assert len(added_jobs) == 1
+    assert added_jobs[0]["kwargs"] == {"expected_version": latest_version}
+
+    added_jobs.clear()
+    await cog.reschedule_daily_challenge(123, "sheep")
+    assert len(added_jobs) == 1
+    assert added_jobs[0]["kwargs"] == {"expected_version": latest_version}

@@ -22,6 +22,7 @@ from bot.api_client import (
     ApiNetworkError,
     ApiProcessingError,
     ApiRateLimitError,
+    OjApiClient,
 )
 from bot.i18n import I18nService
 from bot.leetcode import generate_history_dates
@@ -1102,25 +1103,31 @@ async def _fetch_daily_history(bot: Any, domain: str, anchor_date: str) -> List[
     history_key = (domain, anchor_date)
     cache, in_flight, lock = _get_daily_history_state(bot)
 
-    async def fetch_history_work() -> List[Dict[str, Any]]:
+    async def fetch_history_work() -> tuple[List[Dict[str, Any]], bool]:
         sem = asyncio.Semaphore(5)
 
-        async def fetch_one(d: str):
+        async def fetch_one(d: str) -> tuple[Any, bool]:
             async with sem:
                 try:
-                    return await bot.api.get_daily(domain, d)
+                    return await bot.api.get_daily(domain, d), False
+                except ApiDailyNotFoundError:
+                    return None, False
                 except Exception:
-                    return None
+                    return None, True
 
         try:
             results = await asyncio.gather(*[fetch_one(d) for d in history_dates])
             history_problems = []
-            for requested_date, response in zip(history_dates, results):
+            had_transient_error = False
+            for requested_date, (response, failed) in zip(history_dates, results):
+                if failed:
+                    had_transient_error = True
+                    continue
                 problem = _get_primary_daily_problem(response)
                 if problem:
                     problem.setdefault("date", requested_date)
                     history_problems.append(problem)
-            return history_problems
+            return history_problems, not had_transient_error
         finally:
             current_task = asyncio.current_task()
             async with lock:
@@ -1143,11 +1150,12 @@ async def _fetch_daily_history(bot: Any, domain: str, anchor_date: str) -> List[
             task = asyncio.create_task(fetch_history_work())
             in_flight[history_key] = task
 
-    history_problems = await asyncio.shield(task)
-    async with lock:
-        inserted_at = time.monotonic()
-        _prune_expired_daily_payloads(cache, inserted_at)
-        cache[history_key] = (inserted_at, history_problems)
+    history_problems, cacheable = await asyncio.shield(task)
+    if cacheable:
+        async with lock:
+            inserted_at = time.monotonic()
+            _prune_expired_daily_payloads(cache, inserted_at)
+            cache[history_key] = (inserted_at, history_problems)
     return history_problems
 
 
@@ -1159,19 +1167,21 @@ async def _fetch_daily_payload(
     *,
     source: str | None = None,
     prefer_get_daily: bool = False,
+    request_timeout: float | None = None,
 ) -> dict[str, Any] | None:
     is_leetcode_source = source is None or source in {"leetcode.com", "leetcode.cn"}
     effective_domain = "cn" if source == "leetcode.cn" else domain
 
     try:
         if source is not None:
+            timeout_kwargs = {"timeout": request_timeout} if request_timeout is not None else {}
             if prefer_get_daily or getattr(bot.api, "get_daily_by_source", None) is None:
                 if date_str:
-                    daily_response = await bot.api.get_daily(date=date_str, source=source)
+                    daily_response = await bot.api.get_daily(date=date_str, source=source, **timeout_kwargs)
                 else:
-                    daily_response = await bot.api.get_daily(source=source)
+                    daily_response = await bot.api.get_daily(source=source, **timeout_kwargs)
             else:
-                daily_response = await bot.api.get_daily_by_source(source, date_str)
+                daily_response = await bot.api.get_daily_by_source(source, date_str, **timeout_kwargs)
         elif date_str:
             daily_response = await bot.api.get_daily(domain, date_str)
         else:
@@ -1224,6 +1234,7 @@ async def get_daily_payload(
     *,
     source: str | None = None,
     prefer_get_daily: bool = False,
+    request_timeout: float | None = None,
 ) -> dict[str, Any] | None:
     is_leetcode_source = source is None or source in {"leetcode.com", "leetcode.cn"}
     effective_domain = "cn" if source == "leetcode.cn" else domain
@@ -1232,7 +1243,7 @@ async def get_daily_payload(
     fallback_date = datetime.now(fallback_timezone).strftime("%Y-%m-%d")
     cache_key = (target_key, date_str or f"{_CURRENT_DAILY_PAYLOAD_KEY}:{fallback_date}")
     request_mode = "source" if (prefer_get_daily or not is_leetcode_source) else "domain"
-    inflight_key = (cache_key, request_mode)
+    inflight_key = (cache_key, request_mode, request_timeout)
     cache, in_flight, lock = _get_daily_payload_state(bot)
 
     async def fetch_and_cleanup() -> dict[str, Any] | None:
@@ -1244,6 +1255,7 @@ async def get_daily_payload(
                 fallback_date,
                 source=source,
                 prefer_get_daily=prefer_get_daily,
+                request_timeout=request_timeout,
             )
         finally:
             current_task = asyncio.current_task()
@@ -1309,12 +1321,17 @@ async def send_daily_challenge(
             channel_id,
         )
 
+        request_timeout: float | None = None
+        if daily_source and not interaction and isinstance(getattr(bot, "api", None), OjApiClient):
+            request_timeout = max(getattr(bot.api, "_timeout", 10), 25)
+
         payload = await get_daily_payload(
             bot,
             domain,
             date_str,
             source=daily_source,
             prefer_get_daily=bool(daily_source),
+            request_timeout=request_timeout,
         )
         if payload is None:
             if daily_source and not interaction:

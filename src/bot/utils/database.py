@@ -394,6 +394,24 @@ class SettingsDatabaseManager:
             ).fetchall()
         return [self._push_from_row(row) for row in rows]
 
+    def get_daily_pushes_with_version(self, server_id: int) -> list[dict]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT server_id, source, channel_id, role_id, post_time, timezone, version
+                FROM daily_push_settings
+                WHERE server_id = ?
+                ORDER BY CASE source WHEN 'leetcode.com' THEN 1 WHEN 'sheep' THEN 2 WHEN '0x3f' THEN 3 END
+                """,
+                (server_id,),
+            ).fetchall()
+        pushes = []
+        for row in rows:
+            push = self._push_from_row(row[:6])
+            push["version"] = row[6] or None
+            pushes.append(push)
+        return pushes
+
     def get_all_daily_pushes(self) -> list[dict]:
         with self._connect() as connection:
             rows = connection.execute(
@@ -411,6 +429,27 @@ class SettingsDatabaseManager:
         for row in rows:
             push = self._push_from_row(row[:6])
             push["language"] = row[6]
+            pushes.append(push)
+        return pushes
+
+    def get_all_daily_pushes_with_version(self) -> list[dict]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT
+                    push.server_id, push.source, push.channel_id, push.role_id,
+                    push.post_time, push.timezone, guild.language, push.version
+                FROM daily_push_settings AS push
+                JOIN server_settings AS guild ON guild.server_id = push.server_id
+                ORDER BY push.server_id,
+                    CASE push.source WHEN 'leetcode.com' THEN 1 WHEN 'sheep' THEN 2 WHEN '0x3f' THEN 3 END
+                """
+            ).fetchall()
+        pushes = []
+        for row in rows:
+            push = self._push_from_row(row[:6])
+            push["language"] = row[6]
+            push["version"] = row[7] or None
             pushes.append(push)
         return pushes
 

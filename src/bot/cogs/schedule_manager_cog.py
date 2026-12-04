@@ -1,5 +1,6 @@
 # cogs/schedule_manager_cog.py
 import asyncio
+import math
 import random
 from datetime import datetime
 
@@ -11,6 +12,7 @@ from discord.ext import commands
 from bot.api_client import ApiDailyNotFoundError, ApiIngestionRequiredError, ApiProcessingError, ApiRateLimitError
 from bot.utils.config import DEFAULT_POST_TIME, DEFAULT_TIMEZONE, parse_timezone
 from bot.utils.daily_sources import DAILY_PUSH_SOURCE_LABELS, validate_daily_push_source
+from bot.utils.database import SettingsDatabaseManager
 from bot.utils.logger import get_scheduler_logger
 from bot.utils.ui_helpers import send_daily_challenge
 
@@ -55,8 +57,12 @@ class ScheduleManagerCog(commands.Cog):
         # Clear any existing jobs to avoid duplicates
         self.scheduler.remove_all_jobs()
 
-        # Get all source-specific push settings and create schedules.
-        pushes = self.bot.db.get_all_daily_pushes()
+        # Get all source-specific push settings (with atomic version snapshot when backed by SettingsDatabaseManager).
+        db = getattr(self.bot, "db", None)
+        if isinstance(db, SettingsDatabaseManager):
+            pushes = db.get_all_daily_pushes_with_version()
+        else:
+            pushes = db.get_all_daily_pushes()
         count = 0
 
         for push_settings in pushes:
@@ -90,6 +96,25 @@ class ScheduleManagerCog(commands.Cog):
 
         try:
             validate_daily_push_source(source)
+            expected_version = server_settings.get("version")
+            db = getattr(self.bot, "db", None)
+            if not isinstance(expected_version, str) or not expected_version:
+                if isinstance(db, SettingsDatabaseManager):
+                    live_push, live_version = db.get_daily_push_with_version(server_id, source)
+                    if not live_push or not live_push.get("channel_id"):
+                        return False
+                    channel_id = live_push["channel_id"]
+                    post_time_str = live_push.get("post_time", DEFAULT_POST_TIME)
+                    timezone_str = live_push.get("timezone", DEFAULT_TIMEZONE)
+                    role_id = live_push.get("role_id")
+                    expected_version = live_version
+                else:
+                    get_version = getattr(db, "get_daily_push_version", None)
+                    if callable(get_version):
+                        candidate = get_version(server_id, source)
+                        if isinstance(candidate, str) and candidate:
+                            expected_version = candidate
+
             hour, minute = map(int, post_time_str.split(":"))
             target_timezone = parse_timezone(timezone_str)
 
@@ -101,14 +126,6 @@ class ScheduleManagerCog(commands.Cog):
             # Remove existing job if it exists
             if self.scheduler.get_job(job_id):
                 self.scheduler.remove_job(job_id)
-
-            expected_version = server_settings.get("version")
-            if not isinstance(expected_version, str) or not expected_version:
-                get_version = getattr(getattr(self.bot, "db", None), "get_daily_push_version", None)
-                if callable(get_version):
-                    candidate = get_version(server_id, source)
-                    if isinstance(candidate, str) and candidate:
-                        expected_version = candidate
 
             job_kwargs: dict[str, str] = {}
             if isinstance(expected_version, str) and expected_version:
@@ -245,9 +262,13 @@ class ScheduleManagerCog(commands.Cog):
                         e,
                     )
                     return
-                except ApiProcessingError:
+                except ApiProcessingError as e:
                     if attempt < len(delays):
-                        delay = delays[attempt] + random.uniform(-0.5, 0.5)
+                        retry_after = getattr(e, "retry_after", None)
+                        if isinstance(retry_after, (int, float)) and math.isfinite(retry_after) and retry_after > 0:
+                            delay = min(float(retry_after), 120.0) + random.uniform(0.0, 0.5)
+                        else:
+                            delay = delays[attempt] + random.uniform(-0.5, 0.5)
                         self.logger.warning(
                             f"Server {server_id}, source {source}: API processing "
                             f"(attempt {attempt + 1}/{len(delays) + 1}), "
@@ -296,11 +317,17 @@ class ScheduleManagerCog(commands.Cog):
     async def reschedule_daily_challenge(self, server_id: int = None, source: str = None):
         """Reschedule one source, every source for a server, or every push."""
         if server_id is not None:
+            db = getattr(self.bot, "db", None)
             if source is not None:
                 validate_daily_push_source(source)
                 self.logger.info("Rescheduling daily challenge for server %s, source %s", server_id, source)
                 self._remove_source_job(server_id, source)
-                push_settings = self.bot.db.get_daily_push(server_id, source)
+                if isinstance(db, SettingsDatabaseManager):
+                    push_settings, version = db.get_daily_push_with_version(server_id, source)
+                    if push_settings:
+                        push_settings["version"] = version
+                else:
+                    push_settings = db.get_daily_push(server_id, source)
                 if push_settings and push_settings.get("channel_id"):
                     await self.add_server_schedule(push_settings)
                     self.logger.info("Server %s, source %s has been rescheduled", server_id, source)
@@ -310,7 +337,12 @@ class ScheduleManagerCog(commands.Cog):
                 self.logger.info("Rescheduling every daily source for server %s", server_id)
                 for daily_source in DAILY_PUSH_SOURCE_LABELS:
                     self._remove_source_job(server_id, daily_source)
-                for push_settings in self.bot.db.get_daily_pushes(server_id):
+                pushes = (
+                    db.get_daily_pushes_with_version(server_id)
+                    if isinstance(db, SettingsDatabaseManager)
+                    else db.get_daily_pushes(server_id)
+                )
+                for push_settings in pushes:
                     if push_settings.get("channel_id"):
                         await self.add_server_schedule(push_settings)
                 self.logger.info("Every daily source for server %s has been rescheduled", server_id)

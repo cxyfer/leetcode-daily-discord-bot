@@ -662,3 +662,60 @@ async def test_concurrent_manual_and_scheduled_leetcode_share_history_fetches():
     assert scheduled_payload["daily_source"] == "leetcode.com"
     assert len(manual_payload["history_problems"]) == len(expected_history_dates)
     assert len(scheduled_payload["history_problems"]) == len(expected_history_dates)
+
+
+@pytest.mark.asyncio
+async def test_fetch_daily_history_skips_cache_on_transient_error():
+    expected_history_dates = ui_helpers.generate_history_dates("2026-06-03")
+    assert len(expected_history_dates) >= 2
+
+    bot = _make_bot()
+    fail_once = True
+
+    async def fake_get_daily(domain="com", date_str=None):
+        nonlocal fail_once
+        if date_str == expected_history_dates[0] and fail_once:
+            fail_once = False
+            raise ApiProcessingError("transient upstream processing")
+        return _daily_response(date=date_str or "2026-06-03", domain=domain)
+
+    bot.api = SimpleNamespace(get_daily=AsyncMock(side_effect=fake_get_daily))
+
+    first = await ui_helpers._fetch_daily_history(bot, "com", "2026-06-03")
+    assert len(first) == len(expected_history_dates) - 1
+
+    # Because the first run experienced a transient error, it must NOT cache the incomplete result
+    second = await ui_helpers._fetch_daily_history(bot, "com", "2026-06-03")
+    assert len(second) == len(expected_history_dates)
+    assert bot.api.get_daily.await_count == len(expected_history_dates) * 2
+
+
+@pytest.mark.asyncio
+async def test_scheduled_source_delivery_uses_extended_timeout_while_manual_preserves_session_timeout():
+    api = OjApiClient("https://example.test/api/v1", timeout=10)
+    recorded_timeouts = []
+
+    async def fake_do_request(_method, _path, **kwargs):
+        recorded_timeouts.append(kwargs.get("timeout"))
+        return {"date": "2026-06-09", "source": "sheep", "problems": [_daily_problem("2026-06-09")]}
+
+    api._do_request = AsyncMock(side_effect=fake_do_request)
+
+    bot = _make_bot()
+    bot.api = api
+    bot.get_channel = MagicMock(return_value=None)
+
+    manual_payload = await get_daily_payload(bot, source="sheep")
+    assert manual_payload is not None
+    assert recorded_timeouts == [None]
+
+    channel = AsyncMock()
+    channel.guild = SimpleNamespace(id=123)
+    bot.get_channel = MagicMock(return_value=channel)
+    bot.db = SimpleNamespace(get_daily_push_with_version=lambda *_a: (None, None))
+
+    # Scheduled delivery bypasses cached entry because inflight_key / fresh date differs when clearing cache
+    bot._daily_payload_cache.clear()
+    await send_daily_challenge(bot, 456, None, daily_source="sheep")
+    assert len(recorded_timeouts) == 2
+    assert recorded_timeouts[1] is not None and recorded_timeouts[1].total >= 25
