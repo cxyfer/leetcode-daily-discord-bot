@@ -475,3 +475,64 @@ def test_delete_daily_push_checked_distinguishes_error_from_stale(tmp_path):
 
     assert manager.delete_daily_push_checked(1, "sheep", "wrong-version") == "stale"
     assert manager.delete_daily_push_checked(1, "sheep", version) == "deleted"
+
+
+def test_concurrent_normalized_startup_upgrades_version_column_safely(tmp_path):
+    import threading
+
+    db_path = tmp_path / "concurrent_upgrade.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """
+        CREATE TABLE server_settings (
+            server_id INTEGER PRIMARY KEY,
+            language TEXT NOT NULL DEFAULT 'zh-TW',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE daily_push_settings (
+            server_id INTEGER NOT NULL,
+            source TEXT NOT NULL,
+            channel_id INTEGER NOT NULL,
+            role_id INTEGER,
+            post_time TEXT NOT NULL DEFAULT '08:00',
+            timezone TEXT NOT NULL DEFAULT 'Asia/Taipei',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (server_id, source)
+        )
+        """
+    )
+    conn.execute("INSERT INTO server_settings (server_id, language) VALUES (1, 'zh-TW')")
+    conn.execute(
+        "INSERT INTO daily_push_settings (server_id, source, channel_id, role_id, post_time, timezone) "
+        "VALUES (1, 'sheep', 456, NULL, '08:00', 'UTC')"
+    )
+    conn.commit()
+    conn.close()
+
+    barrier = threading.Barrier(2)
+    errors = []
+
+    def init_worker():
+        barrier.wait()
+        try:
+            SettingsDatabaseManager(db_path)
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=init_worker) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == []
+    manager = SettingsDatabaseManager(db_path)
+    push, version = manager.get_daily_push_with_version(1, "sheep")
+    assert push is not None and push["channel_id"] == 456
+    assert isinstance(version, str) and len(version) > 0

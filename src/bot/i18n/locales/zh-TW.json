@@ -126,6 +126,7 @@
       "role": "標記身分組",
       "time": "發送時間",
       "language": "顯示語言",
+      "daily_pushes": "每日推送",
       "no_pushes": "尚未設定任何每日推送。",
       "not_set": "未設定",
       "unknown_channel": "未知頻道 (ID: {id})",

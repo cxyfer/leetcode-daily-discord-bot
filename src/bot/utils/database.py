@@ -87,12 +87,23 @@ class SettingsDatabaseManager:
 
     @classmethod
     def _create_settings_tables(cls, connection: sqlite3.Connection) -> None:
-        connection.execute(SERVER_SETTINGS_SCHEMA)
-        connection.execute(DAILY_PUSH_SETTINGS_SCHEMA)
-        columns = cls._table_columns(connection, "daily_push_settings")
-        if columns and "version" not in columns:
-            connection.execute("ALTER TABLE daily_push_settings ADD COLUMN version TEXT NOT NULL DEFAULT ''")
-        connection.execute("UPDATE daily_push_settings SET version = lower(hex(randomblob(6))) WHERE version = ''")
+        started_tx = False
+        if not getattr(connection, "in_transaction", False):
+            connection.execute("BEGIN IMMEDIATE")
+            started_tx = True
+        try:
+            connection.execute(SERVER_SETTINGS_SCHEMA)
+            connection.execute(DAILY_PUSH_SETTINGS_SCHEMA)
+            columns = cls._table_columns(connection, "daily_push_settings")
+            if columns and "version" not in columns:
+                connection.execute("ALTER TABLE daily_push_settings ADD COLUMN version TEXT NOT NULL DEFAULT ''")
+            connection.execute("UPDATE daily_push_settings SET version = lower(hex(randomblob(6))) WHERE version = ''")
+            if started_tx:
+                connection.commit()
+        except Exception:
+            if started_tx and getattr(connection, "in_transaction", False):
+                connection.rollback()
+            raise
 
     def _create_migration_backup(self, connection: sqlite3.Connection) -> Path:
         timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")

@@ -126,6 +126,7 @@
       "role": "Role",
       "time": "Post Time",
       "language": "Language",
+      "daily_pushes": "Daily Pushes",
       "no_pushes": "No daily pushes configured.",
       "not_set": "Not set",
       "unknown_channel": "Unknown Channel (ID: {id})",

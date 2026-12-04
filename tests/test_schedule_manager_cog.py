@@ -313,6 +313,8 @@ async def test_schedule_version_and_cleared_role_abort_stale_job(tmp_path, monke
     class _DummyBot:
         def __init__(self):
             self.db = db
+            self.llm = None
+            self.llm_pro = None
             self.config = SimpleNamespace(default_locale="en-US")
             self.i18n = SimpleNamespace(
                 resolve_locale=lambda **_kw: "en-US",
@@ -483,3 +485,144 @@ async def test_schedule_atomic_snapshot_prevents_stale_trigger_with_new_version(
     await cog.reschedule_daily_challenge(123, "sheep")
     assert len(added_jobs) == 1
     assert added_jobs[0]["kwargs"] == {"expected_version": latest_version}
+
+
+@pytest.mark.asyncio
+async def test_notification_only_change_preserves_inflight_delivery_and_uses_live_target(tmp_path, monkeypatch):
+    import logging
+    from types import SimpleNamespace
+
+    from bot.utils import ui_helpers
+    from bot.utils.database import SettingsDatabaseManager
+
+    db = SettingsDatabaseManager(tmp_path / "inflight_edit.db")
+    assert db.set_daily_push(123, "sheep", 456, role_id=789, post_time="08:00", timezone="UTC") is True
+    push, _ = db.get_daily_push_with_version(123, "sheep")
+
+    class _DummyScheduler:
+        def get_job(self, _job_id):
+            return None
+
+        def remove_job(self, _job_id):
+            return None
+
+        def add_job(self, func, trigger, args=None, kwargs=None, id=None, **_extra):
+            added_jobs.append({"func": func, "args": args, "kwargs": kwargs, "id": id})
+
+    class _DummyChannel:
+        def __init__(self, cid):
+            self.id = cid
+            self.guild = SimpleNamespace(id=123, get_role=lambda rid: SimpleNamespace(mention=f"<@&{rid}>"))
+            self.sent = []
+
+        async def send(self, *args, **kwargs):
+            self.sent.append((args, kwargs))
+
+    added_jobs = []
+    old_channel = _DummyChannel(456)
+    new_channel = _DummyChannel(999)
+
+    class _DummyBot:
+        def __init__(self):
+            self.db = db
+            self.llm = None
+            self.llm_pro = None
+            self.config = SimpleNamespace(default_locale="en-US")
+            self.i18n = SimpleNamespace(
+                resolve_locale=lambda **_kw: "en-US",
+                t=lambda key, *_a, **_kw: key,
+            )
+
+        def get_channel(self, cid):
+            return {456: old_channel, 999: new_channel}.get(cid)
+
+    cog = schedule_module.ScheduleManagerCog.__new__(schedule_module.ScheduleManagerCog)
+    cog.bot = _DummyBot()
+    cog.logger = logging.getLogger("test_inflight_notify_edit")
+    cog.scheduler = _DummyScheduler()
+    cog.scheduled_delivery_lock = asyncio.Lock()
+    cog.scheduled_deliveries_in_progress = set()
+    cog._active_source_tasks = {}
+
+    await cog.add_server_schedule(push)
+
+    fetch_started = asyncio.Event()
+    release_fetch = asyncio.Event()
+
+    async def fake_get_daily_payload(*_args, **_kwargs):
+        fetch_started.set()
+        await release_fetch.wait()
+        problem = {
+            "id": "demo-1",
+            "source": "sheep",
+            "slug": "demo-problem",
+            "title": "Demo",
+            "title_cn": "",
+            "link": "https://example.com",
+            "difficulty": "Medium",
+            "ac_rate": 50.0,
+            "rating": 1500,
+            "tags": [],
+            "date": "2026-06-04",
+        }
+        return {
+            "challenge_info": problem,
+            "problems": [problem],
+            "history_problems": [],
+            "resolved_date": "2026-06-04",
+            "daily_source": "sheep",
+        }
+
+    monkeypatch.setattr(ui_helpers, "get_daily_payload", fake_get_daily_payload)
+
+    job_task = asyncio.create_task(cog.send_daily_challenge_job(*added_jobs[0]["args"], **added_jobs[0]["kwargs"]))
+    await fetch_started.wait()
+
+    # Admin updates channel + clears role while keeping 08:00 UTC
+    assert db.set_daily_push(123, "sheep", 999, role_id=None, post_time="08:00", timezone="UTC") is True
+    await cog.reschedule_daily_challenge(123, "sheep")
+    assert not job_task.cancelled()
+
+    release_fetch.set()
+    await job_task
+
+    assert old_channel.sent == []
+    assert len(new_channel.sent) == 1
+    assert new_channel.sent[0][1]["content"] is None
+
+
+@pytest.mark.asyncio
+async def test_scheduled_retry_pins_source_publish_date_across_midnight(monkeypatch):
+    import logging
+
+    now_utc = datetime(2026, 6, 3, 15, 59, 30, tzinfo=pytz.UTC)  # 23:59:30 Asia/Taipei
+    seen_dates = []
+
+    async def fake_sleep(_seconds):
+        nonlocal now_utc
+        now_utc = datetime(2026, 6, 3, 16, 1, 0, tzinfo=pytz.UTC)  # 00:01:00 next day in Asia/Taipei
+
+    async def fake_send_daily_challenge(**kwargs):
+        seen_dates.append(kwargs.get("date_str"))
+        if len(seen_dates) == 1:
+            raise ApiProcessingError("fetching upstream", retry_after=90)
+        return {"title": "Pinned Date Problem"}
+
+    monkeypatch.setattr(schedule_module, "datetime", SimpleNamespace(now=lambda tz=None: now_utc.astimezone(tz)))
+    monkeypatch.setattr(schedule_module.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(schedule_module, "send_daily_challenge", fake_send_daily_challenge)
+
+    cog = schedule_module.ScheduleManagerCog.__new__(schedule_module.ScheduleManagerCog)
+    cog.bot = SimpleNamespace(
+        db=SimpleNamespace(),
+        config=SimpleNamespace(default_locale="en-US"),
+        i18n=SimpleNamespace(resolve_locale=lambda **_kw: "en-US"),
+    )
+    cog.logger = logging.getLogger("test_midnight_retry")
+    cog.scheduled_delivery_lock = asyncio.Lock()
+    cog.scheduled_deliveries_in_progress = set()
+    cog._active_source_tasks = {}
+
+    await cog.send_daily_challenge_job(123, "sheep", 456, 789, "Asia/Taipei")
+
+    assert seen_dates == [None, "2026-06-03"]

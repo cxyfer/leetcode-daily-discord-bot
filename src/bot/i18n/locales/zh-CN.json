@@ -126,6 +126,7 @@
       "role": "标记身份组",
       "time": "发送时间",
       "language": "显示语言",
+      "daily_pushes": "每日推送",
       "no_pushes": "尚未设置任何每日推送。",
       "not_set": "未设置",
       "unknown_channel": "未知频道 (ID: {id})",

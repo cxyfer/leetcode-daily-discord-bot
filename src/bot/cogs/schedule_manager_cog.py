@@ -24,6 +24,7 @@ class ScheduleManagerCog(commands.Cog):
         self.scheduled_delivery_lock = asyncio.Lock()
         self.scheduled_deliveries_in_progress = set()
         self._active_source_tasks: dict[tuple[int, str], set[asyncio.Task]] = {}
+        self._scheduled_timings: dict[tuple[int, str], tuple[str, str]] = {}
 
         # Setup APScheduler (uses MemoryJobStore by default, avoiding Discord object serialization issues)
         job_defaults = {
@@ -37,6 +38,13 @@ class ScheduleManagerCog(commands.Cog):
     @staticmethod
     def _job_id(server_id: int, source: str) -> str:
         return f"daily_challenge:{server_id}:{source}"
+
+    def _get_scheduled_timings(self) -> dict[tuple[int, str], tuple[str, str]]:
+        timings = getattr(self, "_scheduled_timings", None)
+        if timings is None:
+            timings = {}
+            self._scheduled_timings = timings
+        return timings
 
     async def initialize_schedules(self):
         """
@@ -142,6 +150,7 @@ class ScheduleManagerCog(commands.Cog):
                 misfire_grace_time=300,  # 5 minutes grace time
                 name=f"Daily Challenge for Server {server_id} ({source})",
             )
+            self._get_scheduled_timings()[(server_id, source)] = (post_time_str, timezone_str)
 
             self.logger.info(
                 "Scheduled daily challenge for server %s, source %s at %s %s",
@@ -211,6 +220,9 @@ class ScheduleManagerCog(commands.Cog):
 
         scheduled_timezone = parse_timezone(timezone_str)
         daily_date = datetime.now(scheduled_timezone).strftime("%Y-%m-%d")
+        expected_schedule = self._get_scheduled_timings().get((server_id, source))
+        source_tz = pytz.UTC if source in {"leetcode.com", "leetcode.cn"} else pytz.timezone("Asia/Taipei")
+        source_date = datetime.now(source_tz).strftime("%Y-%m-%d")
         delivery_key = (server_id, channel_id, source, daily_date)
         if not await self._mark_scheduled_delivery_started(delivery_key):
             self.logger.info(
@@ -238,8 +250,12 @@ class ScheduleManagerCog(commands.Cog):
                         "guild_locale": guild_locale,
                         "daily_source": source,
                     }
+                    if attempt > 0:
+                        send_kwargs["date_str"] = source_date
                     if expected_version is not None:
                         send_kwargs["expected_push_version"] = expected_version
+                    if expected_schedule is not None:
+                        send_kwargs["expected_schedule"] = expected_schedule
                     result = await send_daily_challenge(**send_kwargs)
                     if result:
                         self.logger.info(
@@ -307,8 +323,10 @@ class ScheduleManagerCog(commands.Cog):
             if task is not current_task and not task.done():
                 task.cancel()
 
-    def _remove_source_job(self, server_id: int, source: str) -> None:
-        self._cancel_active_source_tasks(server_id, source)
+    def _remove_source_job(self, server_id: int, source: str, *, cancel_active: bool = True) -> None:
+        if cancel_active:
+            self._cancel_active_source_tasks(server_id, source)
+            self._get_scheduled_timings().pop((server_id, source), None)
         job_id = self._job_id(server_id, source)
         if self.scheduler.get_job(job_id):
             self.scheduler.remove_job(job_id)
@@ -318,16 +336,27 @@ class ScheduleManagerCog(commands.Cog):
         """Reschedule one source, every source for a server, or every push."""
         if server_id is not None:
             db = getattr(self.bot, "db", None)
+            timings = self._get_scheduled_timings()
             if source is not None:
                 validate_daily_push_source(source)
                 self.logger.info("Rescheduling daily challenge for server %s, source %s", server_id, source)
-                self._remove_source_job(server_id, source)
                 if isinstance(db, SettingsDatabaseManager):
                     push_settings, version = db.get_daily_push_with_version(server_id, source)
                     if push_settings:
                         push_settings["version"] = version
                 else:
                     push_settings = db.get_daily_push(server_id, source)
+                prev_timing = timings.get((server_id, source))
+                new_timing = (
+                    (
+                        push_settings.get("post_time", DEFAULT_POST_TIME),
+                        push_settings.get("timezone", DEFAULT_TIMEZONE),
+                    )
+                    if (push_settings and push_settings.get("channel_id"))
+                    else None
+                )
+                timing_unchanged = prev_timing is not None and new_timing == prev_timing
+                self._remove_source_job(server_id, source, cancel_active=not timing_unchanged)
                 if push_settings and push_settings.get("channel_id"):
                     await self.add_server_schedule(push_settings)
                     self.logger.info("Server %s, source %s has been rescheduled", server_id, source)
@@ -335,13 +364,25 @@ class ScheduleManagerCog(commands.Cog):
                     self.logger.info("Server %s, source %s has no settings; schedule removed", server_id, source)
             else:
                 self.logger.info("Rescheduling every daily source for server %s", server_id)
-                for daily_source in DAILY_PUSH_SOURCE_LABELS:
-                    self._remove_source_job(server_id, daily_source)
                 pushes = (
                     db.get_daily_pushes_with_version(server_id)
                     if isinstance(db, SettingsDatabaseManager)
                     else db.get_daily_pushes(server_id)
                 )
+                new_by_source = {p["source"]: p for p in pushes if p.get("channel_id")}
+                for daily_source in DAILY_PUSH_SOURCE_LABELS:
+                    prev_timing = timings.get((server_id, daily_source))
+                    candidate = new_by_source.get(daily_source)
+                    new_timing = (
+                        (
+                            candidate.get("post_time", DEFAULT_POST_TIME),
+                            candidate.get("timezone", DEFAULT_TIMEZONE),
+                        )
+                        if candidate
+                        else None
+                    )
+                    timing_unchanged = prev_timing is not None and new_timing == prev_timing
+                    self._remove_source_job(server_id, daily_source, cancel_active=not timing_unchanged)
                 for push_settings in pushes:
                     if push_settings.get("channel_id"):
                         await self.add_server_schedule(push_settings)

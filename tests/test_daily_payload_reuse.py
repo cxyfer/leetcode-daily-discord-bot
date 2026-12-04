@@ -719,3 +719,42 @@ async def test_scheduled_source_delivery_uses_extended_timeout_while_manual_pres
     await send_daily_challenge(bot, 456, None, daily_source="sheep")
     assert len(recorded_timeouts) == 2
     assert recorded_timeouts[1] is not None and recorded_timeouts[1].total >= 25
+
+
+def test_overview_embed_splits_long_problem_lines_within_discord_field_limit():
+    problems = [
+        {
+            "id": f"CF2100{chr(65 + idx)}",
+            "source": "codeforces",
+            "title": f"Long Problem {idx} " + ("X" * 180),
+            "difficulty": "1800",
+            "rating": 1800,
+            "link": f"https://codeforces.com/problemset/problem/2100/{chr(65 + idx)}",
+        }
+        for idx in range(5)
+    ]
+
+    embed = create_problems_overview_embed(problems, "com", source_label="Sheep", show_instructions=False)
+
+    assert is_embed_within_limits(embed) is True
+    assert len(embed.fields) > 1
+    assert all(len(field.value) <= 1024 for field in embed.fields)
+    combined = "\n".join(field.value for field in embed.fields)
+    positions = [combined.index(f"Long Problem {idx}") for idx in range(5)]
+    assert positions == sorted(positions)
+
+
+@pytest.mark.parametrize(
+    ("locale", "expected_header"),
+    [("zh-TW", "每日推送"), ("zh-CN", "每日推送"), ("en-US", "Daily Pushes")],
+)
+def test_settings_embed_empty_pushes_localizes_field_title(locale, expected_header):
+    from pathlib import Path
+
+    from bot.i18n import I18nService
+
+    bot = SimpleNamespace(
+        i18n=I18nService(locales_dir=Path(__file__).resolve().parents[1] / "src" / "bot" / "i18n" / "locales")
+    )
+    embed = ui_helpers.create_settings_embed("Guild", [], language=locale, bot=bot, locale=locale)
+    assert embed.fields[-1].name == expected_header

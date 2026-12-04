@@ -29,6 +29,7 @@ from bot.leetcode import generate_history_dates
 
 from .config import DEFAULT_POST_TIME, DEFAULT_TIMEZONE
 from .daily_sources import DAILY_PUSH_SOURCE_LABELS
+from .database import SettingsDatabaseManager
 from .ui_constants import (
     BUTTON_EMOJIS,
     DEFAULT_COLOR,
@@ -771,6 +772,31 @@ def create_submission_view(
     return view
 
 
+def _format_overview_problem_line(problem: Dict[str, Any], max_length: int = MAX_FIELD_LENGTH) -> str:
+    """Format one problem entry for an overview embed field within Discord's field length limit."""
+    emoji = get_problem_emoji(problem)
+    source = problem.get("source", "leetcode")
+    sep = "." if source == "leetcode" else ":"
+    prefix = f"- {emoji} **[{problem['id']}{sep} "
+    rating_suffix = (
+        f" {FIELD_EMOJIS['rating']}{round(problem['rating'])}"
+        if problem.get("rating") and problem["rating"] > 0
+        else ""
+    )
+    suffix = f"]({problem['link']})**{rating_suffix}"
+    title = str(problem["title"])
+    line = f"{prefix}{title}{suffix}"
+    if len(line) <= max_length:
+        return line
+
+    title_budget = max_length - len(prefix) - len(suffix) - 3
+    if title_budget >= 1:
+        line = f"{prefix}{title[:title_budget]}...{suffix}"
+        if len(line) <= max_length:
+            return line
+    return line[: max(0, max_length - 3)] + "..."
+
+
 def create_problems_overview_embed(
     problems: List[Dict[str, Any]],
     domain: str,
@@ -802,26 +828,22 @@ def create_problems_overview_embed(
     if (title or message) and user:
         embed.set_author(name=f"{user.display_name}", icon_url=user.display_avatar.url)
 
-    for i in range(0, len(problems), PROBLEMS_PER_FIELD):
-        chunk = problems[i : i + PROBLEMS_PER_FIELD]
-        field_number = (i // PROBLEMS_PER_FIELD) + 1
+    formatted_lines = [_format_overview_problem_line(problem) for problem in problems]
+    chunks: list[list[str]] = []
+    current_chunk: list[str] = []
+    for line in formatted_lines:
+        candidate = "\n".join([*current_chunk, line])
+        if current_chunk and (len(current_chunk) >= PROBLEMS_PER_FIELD or len(candidate) > MAX_FIELD_LENGTH):
+            chunks.append(current_chunk)
+            current_chunk = [line]
+        else:
+            current_chunk.append(line)
+    if current_chunk:
+        chunks.append(current_chunk)
 
-        problem_lines = []
-        for problem in chunk:
-            emoji = get_problem_emoji(problem)
-            source = problem.get("source", "leetcode")
-
-            if source == "leetcode":
-                line = f"- {emoji} **[{problem['id']}. {problem['title']}]({problem['link']})**"
-            else:
-                line = f"- {emoji} **[{problem['id']}: {problem['title']}]({problem['link']})**"
-            if problem.get("rating") and problem["rating"] > 0:
-                line += f" {FIELD_EMOJIS['rating']}{round(problem['rating'])}"
-
-            problem_lines.append(line)
-
-        problems_emoji = FIELD_EMOJIS["problems"]
-        if len(problems) <= PROBLEMS_PER_FIELD:
+    problems_emoji = FIELD_EMOJIS["problems"]
+    for field_number, problem_lines in enumerate(chunks, start=1):
+        if len(chunks) == 1:
             problems_label = i18n.t("ui.embed.problems", locale) if i18n else "Problems"
             field_name = f"{problems_emoji} {problems_label}"
         else:
@@ -914,8 +936,9 @@ def create_settings_embed(
     embed.add_field(name=language_label, value=language_display, inline=False)
 
     if not pushes:
+        pushes_label = i18n.t("ui.settings.daily_pushes", locale) if i18n else "Daily Pushes"
         no_pushes = i18n.t("ui.settings.no_pushes", locale) if i18n else "No daily pushes configured"
-        embed.add_field(name="Daily Pushes", value=no_pushes, inline=False)
+        embed.add_field(name=pushes_label, value=no_pushes, inline=False)
         return embed
 
     for push in pushes:
@@ -1303,6 +1326,7 @@ async def send_daily_challenge(
     date_str: str | None = None,
     daily_source: str | None = None,
     expected_push_version: str | None = None,
+    expected_schedule: tuple[str, str] | None = None,
 ):
     """Fetches and sends the daily challenge via API."""
     if interaction:
@@ -1416,23 +1440,57 @@ async def send_daily_challenge(
                     db is not None
                     and isinstance(guild_id, int)
                     and active_source in DAILY_PUSH_SOURCE_LABELS
-                    and callable(getattr(db, "get_daily_push", None))
+                    and (isinstance(db, SettingsDatabaseManager) or callable(getattr(db, "get_daily_push", None)))
                 ):
-                    current_push = db.get_daily_push(guild_id, active_source)
-                    if current_push is None or (
-                        isinstance(current_push, dict)
-                        and (current_push.get("channel_id") != channel_id or current_push.get("role_id") != role_id)
-                    ):
+                    live_version = None
+                    if isinstance(db, SettingsDatabaseManager):
+                        current_push, live_version = db.get_daily_push_with_version(guild_id, active_source)
+                    else:
+                        current_push = db.get_daily_push(guild_id, active_source)
+                        if callable(getattr(db, "get_daily_push_version", None)):
+                            live_version = db.get_daily_push_version(guild_id, active_source)
+
+                    if current_push is None or (isinstance(current_push, dict) and not current_push.get("channel_id")):
                         logger.info(
-                            "Skipping daily delivery for guild %s, source %s: push was removed or changed",
+                            "Skipping daily delivery for guild %s, source %s: push was removed",
                             guild_id,
                             active_source,
                         )
                         return None
-                    if expected_push_version is not None and callable(getattr(db, "get_daily_push_version", None)):
-                        live_version = db.get_daily_push_version(guild_id, active_source)
-                        if live_version is None or (
-                            isinstance(live_version, str) and live_version != expected_push_version
+
+                    if expected_schedule is not None and isinstance(current_push, dict):
+                        live_schedule = (
+                            current_push.get("post_time", DEFAULT_POST_TIME),
+                            current_push.get("timezone", DEFAULT_TIMEZONE),
+                        )
+                        if live_schedule != expected_schedule:
+                            logger.info(
+                                "Skipping stale daily delivery for guild %s, source %s: schedule timing changed",
+                                guild_id,
+                                active_source,
+                            )
+                            return None
+                        live_channel_id = current_push["channel_id"]
+                        role_id = current_push.get("role_id")
+                        if live_channel_id != channel_id:
+                            channel_id = live_channel_id
+                            target_channel = bot.get_channel(channel_id)
+                            if not target_channel:
+                                logger.error("Could not find updated channel %s", channel_id)
+                                return None
+                    else:
+                        if isinstance(current_push, dict) and (
+                            current_push.get("channel_id") != channel_id or current_push.get("role_id") != role_id
+                        ):
+                            logger.info(
+                                "Skipping daily delivery for guild %s, source %s: push was removed or changed",
+                                guild_id,
+                                active_source,
+                            )
+                            return None
+                        if expected_push_version is not None and (
+                            live_version is None
+                            or (isinstance(live_version, str) and live_version != expected_push_version)
                         ):
                             logger.info(
                                 "Skipping stale daily delivery for guild %s, source %s: push version changed",
