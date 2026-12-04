@@ -12,6 +12,7 @@ DEFAULT_DB_PATH = DATA_DIR / "data.db"
 DEFAULT_INIT_SCRIPT_PATH = DATA_DIR / "init_db_schema.sql"
 PRESERVED_TABLES = (
     "server_settings",
+    "daily_push_settings",
     "llm_translate_results",
     "llm_inspire_results",
 )
@@ -20,6 +21,7 @@ LEGACY_COLUMN_ALIASES = {
     "llm_inspire_results": {"source": "domain"},
 }
 LEGACY_DEFAULT_VALUES = {
+    "daily_push_settings": {"version": ""},
     "llm_translate_results": {"locale": "zh-TW"},
     "llm_inspire_results": {"locale": "zh-TW"},
 }
@@ -133,11 +135,81 @@ def get_select_expressions(
     return expressions
 
 
+def copy_legacy_daily_push_settings(conn: sqlite3.Connection) -> bool:
+    if not table_exists(conn, "old", "server_settings"):
+        return False
+
+    legacy_columns = set(get_table_columns(conn, "old", "server_settings"))
+    required_columns = {"server_id", "channel_id", "role_id", "post_time", "timezone"}
+    if not required_columns.issubset(legacy_columns):
+        return False
+
+    created_at_col = (
+        "COALESCE(created_at, CURRENT_TIMESTAMP)" if "created_at" in legacy_columns else "CURRENT_TIMESTAMP"
+    )
+    updated_at_col = (
+        "COALESCE(updated_at, CURRENT_TIMESTAMP)" if "updated_at" in legacy_columns else "CURRENT_TIMESTAMP"
+    )
+
+    conflicts = conn.execute(
+        """
+        SELECT legacy.server_id
+        FROM old.server_settings AS legacy
+        JOIN main.daily_push_settings AS existing
+            ON existing.server_id = legacy.server_id AND existing.source = 'leetcode.com'
+        WHERE existing.channel_id != legacy.channel_id
+           OR existing.role_id IS NOT legacy.role_id
+           OR existing.post_time != COALESCE(legacy.post_time, '00:00')
+           OR existing.timezone != COALESCE(legacy.timezone, 'UTC')
+        """
+    ).fetchall()
+    if conflicts:
+        conflict_ids = ", ".join(str(row[0]) for row in conflicts)
+        raise RuntimeError(
+            f"Conflicting legacy and normalized leetcode.com push settings for server(s): {conflict_ids}"
+        )
+
+    conn.execute(
+        f"""
+        INSERT OR IGNORE INTO main.daily_push_settings
+            (server_id, source, channel_id, role_id, post_time, timezone, version, created_at, updated_at)
+        SELECT
+            server_id,
+            'leetcode.com',
+            channel_id,
+            role_id,
+            COALESCE(post_time, '00:00'),
+            COALESCE(timezone, 'UTC'),
+            lower(hex(randomblob(6))),
+            {created_at_col},
+            {updated_at_col}
+        FROM old.server_settings
+        """
+    )
+
+    legacy_count = conn.execute("SELECT COUNT(*) FROM old.server_settings").fetchone()[0]
+    migrated_count = conn.execute(
+        """
+        SELECT COUNT(*)
+        FROM old.server_settings AS legacy
+        JOIN main.server_settings AS guild ON guild.server_id = legacy.server_id
+        JOIN main.daily_push_settings AS push
+            ON push.server_id = legacy.server_id AND push.source = 'leetcode.com'
+        """
+    ).fetchone()[0]
+    if migrated_count != legacy_count:
+        raise RuntimeError(
+            f"Legacy daily push cleanup migration failed: expected={legacy_count}, migrated={migrated_count}"
+        )
+    return True
+
+
 def rebuild_database(db_path: Path, init_script_path: Path, temp_db_path: Path) -> list[str]:
     init_sql = init_script_path.read_text(encoding="utf-8")
     copied_tables: list[str] = []
 
     with sqlite3.connect(temp_db_path) as conn:
+        conn.execute("PRAGMA foreign_keys = ON")
         conn.executescript(init_sql)
         conn.execute("ATTACH DATABASE ? AS old", (str(db_path),))
 
@@ -159,6 +231,9 @@ def rebuild_database(db_path: Path, init_script_path: Path, temp_db_path: Path) 
                 f"SELECT {select_columns} FROM old.{quote_ident(table_name)}"
             )
             copied_tables.append(table_name)
+
+        if copy_legacy_daily_push_settings(conn) and "daily_push_settings" not in copied_tables:
+            copied_tables.append("daily_push_settings")
 
     return copied_tables
 

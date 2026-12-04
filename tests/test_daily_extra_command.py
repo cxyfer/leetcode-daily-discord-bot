@@ -293,7 +293,7 @@ async def test_daily_extra_rejects_unsafe_single_problem_routing(bad_problem):
 async def test_daily_extra_rejects_oversized_overview_embed():
     bot = _make_bot("en-US")
     long_title = "Very Long Problem Title " * 12
-    problems = [_make_cf_problem(f"1985{chr(65 + i)}", title=long_title) for i in range(5)]
+    problems = [_make_cf_problem(f"1985{chr(65 + i)}", title=long_title) for i in range(25)]
     bot.api.get_daily_by_source.return_value = {
         "date": "2026-06-05",
         "source": "0x3f",

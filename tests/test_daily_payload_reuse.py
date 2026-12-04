@@ -570,3 +570,191 @@ def test_is_embed_within_limits_enforces_individual_discord_limits():
     overlong_author = discord.Embed(title="Ok")
     overlong_author.set_author(name="A" * 257)
     assert is_embed_within_limits(overlong_author) is False
+
+
+@pytest.mark.asyncio
+async def test_inflight_separates_manual_domain_from_scheduled_source_but_shares_cache(monkeypatch):
+    bot = _make_bot()
+    manual_started = asyncio.Event()
+    release_manual = asyncio.Event()
+    calls = []
+
+    async def get_daily(*args, source=None, **_kwargs):
+        calls.append((args, source))
+        if source is None:
+            manual_started.set()
+            await release_manual.wait()
+            return _daily_response("2026-06-03", "com")
+        return _daily_response("2026-06-03", "com")
+
+    bot.api.get_daily = AsyncMock(side_effect=get_daily)
+    monkeypatch.setattr(ui_helpers, "generate_history_dates", lambda _anchor: [])
+
+    manual_task = asyncio.create_task(get_daily_payload(bot, domain="com", date_str="2026-06-03"))
+    await manual_started.wait()
+    scheduled_payload = await get_daily_payload(
+        bot, domain="com", date_str="2026-06-03", source="leetcode.com", prefer_get_daily=True
+    )
+    release_manual.set()
+    manual_payload = await manual_task
+
+    assert len(calls) == 2
+    assert scheduled_payload["daily_source"] == "leetcode.com"
+    assert manual_payload["daily_source"] == "leetcode.com"
+    assert await get_daily_payload(bot, domain="com", date_str="2026-06-03") is manual_payload
+
+
+@pytest.mark.asyncio
+async def test_concurrent_manual_and_scheduled_leetcode_share_history_fetches():
+    expected_history_dates = ui_helpers.generate_history_dates("2026-06-03")
+    assert len(expected_history_dates) > 0
+
+    bot = _make_bot()
+    primary_calls = []
+    history_calls = []
+    manual_primary_started = asyncio.Event()
+    release_manual_primary = asyncio.Event()
+    history_started = asyncio.Event()
+    release_history = asyncio.Event()
+
+    async def fake_get_daily(domain="com", date_str=None, *, date=None, source=None):
+        effective_date = date if date is not None else date_str
+        if effective_date == "2026-06-03":
+            primary_calls.append(("get_daily", domain, effective_date, source))
+            if len(primary_calls) == 1:
+                manual_primary_started.set()
+                await release_manual_primary.wait()
+            return _daily_response(date=effective_date, domain=domain)
+
+        history_calls.append((domain, effective_date))
+        if effective_date == expected_history_dates[0]:
+            history_started.set()
+            await release_history.wait()
+        return _daily_response(date=effective_date, domain=domain)
+
+    async def fake_get_daily_by_source(source, date_str=None):
+        primary_calls.append(("get_daily_by_source", source, date_str))
+        return _daily_response(date=date_str or "2026-06-03", domain="com")
+
+    bot.api = SimpleNamespace(
+        get_daily=AsyncMock(side_effect=fake_get_daily),
+        get_daily_by_source=AsyncMock(side_effect=fake_get_daily_by_source),
+    )
+
+    manual_task = asyncio.create_task(get_daily_payload(bot, domain="com", date_str="2026-06-03"))
+    await manual_primary_started.wait()
+    scheduled_task = asyncio.create_task(
+        get_daily_payload(bot, domain="com", date_str="2026-06-03", source="leetcode.com", prefer_get_daily=True)
+    )
+
+    # Let scheduled finish its primary call and enter _fetch_daily_history first, then release manual
+    await history_started.wait()
+    release_manual_primary.set()
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    release_history.set()
+
+    manual_payload, scheduled_payload = await asyncio.gather(manual_task, scheduled_task)
+
+    assert len(primary_calls) == 2
+    assert len(history_calls) == len(expected_history_dates)
+    assert manual_payload["daily_source"] == "leetcode.com"
+    assert scheduled_payload["daily_source"] == "leetcode.com"
+    assert len(manual_payload["history_problems"]) == len(expected_history_dates)
+    assert len(scheduled_payload["history_problems"]) == len(expected_history_dates)
+
+
+@pytest.mark.asyncio
+async def test_fetch_daily_history_skips_cache_on_transient_error():
+    expected_history_dates = ui_helpers.generate_history_dates("2026-06-03")
+    assert len(expected_history_dates) >= 2
+
+    bot = _make_bot()
+    fail_once = True
+
+    async def fake_get_daily(domain="com", date_str=None):
+        nonlocal fail_once
+        if date_str == expected_history_dates[0] and fail_once:
+            fail_once = False
+            raise ApiProcessingError("transient upstream processing")
+        return _daily_response(date=date_str or "2026-06-03", domain=domain)
+
+    bot.api = SimpleNamespace(get_daily=AsyncMock(side_effect=fake_get_daily))
+
+    first = await ui_helpers._fetch_daily_history(bot, "com", "2026-06-03")
+    assert len(first) == len(expected_history_dates) - 1
+
+    # Because the first run experienced a transient error, it must NOT cache the incomplete result
+    second = await ui_helpers._fetch_daily_history(bot, "com", "2026-06-03")
+    assert len(second) == len(expected_history_dates)
+    assert bot.api.get_daily.await_count == len(expected_history_dates) * 2
+
+
+@pytest.mark.asyncio
+async def test_scheduled_source_delivery_uses_extended_timeout_while_manual_preserves_session_timeout():
+    api = OjApiClient("https://example.test/api/v1", timeout=10)
+    recorded_timeouts = []
+
+    async def fake_do_request(_method, _path, **kwargs):
+        recorded_timeouts.append(kwargs.get("timeout"))
+        return {"date": "2026-06-09", "source": "sheep", "problems": [_daily_problem("2026-06-09")]}
+
+    api._do_request = AsyncMock(side_effect=fake_do_request)
+
+    bot = _make_bot()
+    bot.api = api
+    bot.get_channel = MagicMock(return_value=None)
+
+    manual_payload = await get_daily_payload(bot, source="sheep")
+    assert manual_payload is not None
+    assert recorded_timeouts == [None]
+
+    channel = AsyncMock()
+    channel.guild = SimpleNamespace(id=123)
+    bot.get_channel = MagicMock(return_value=channel)
+    bot.db = SimpleNamespace(get_daily_push_with_version=lambda *_a: (None, None))
+
+    # Scheduled delivery bypasses cached entry because inflight_key / fresh date differs when clearing cache
+    bot._daily_payload_cache.clear()
+    await send_daily_challenge(bot, 456, None, daily_source="sheep")
+    assert len(recorded_timeouts) == 2
+    assert recorded_timeouts[1] is not None and recorded_timeouts[1].total >= 25
+
+
+def test_overview_embed_splits_long_problem_lines_within_discord_field_limit():
+    problems = [
+        {
+            "id": f"CF2100{chr(65 + idx)}",
+            "source": "codeforces",
+            "title": f"Long Problem {idx} " + ("X" * 180),
+            "difficulty": "1800",
+            "rating": 1800,
+            "link": f"https://codeforces.com/problemset/problem/2100/{chr(65 + idx)}",
+        }
+        for idx in range(5)
+    ]
+
+    embed = create_problems_overview_embed(problems, "com", source_label="Sheep", show_instructions=False)
+
+    assert is_embed_within_limits(embed) is True
+    assert len(embed.fields) > 1
+    assert all(len(field.value) <= 1024 for field in embed.fields)
+    combined = "\n".join(field.value for field in embed.fields)
+    positions = [combined.index(f"Long Problem {idx}") for idx in range(5)]
+    assert positions == sorted(positions)
+
+
+@pytest.mark.parametrize(
+    ("locale", "expected_header"),
+    [("zh-TW", "每日推送"), ("zh-CN", "每日推送"), ("en-US", "Daily Pushes")],
+)
+def test_settings_embed_empty_pushes_localizes_field_title(locale, expected_header):
+    from pathlib import Path
+
+    from bot.i18n import I18nService
+
+    bot = SimpleNamespace(
+        i18n=I18nService(locales_dir=Path(__file__).resolve().parents[1] / "src" / "bot" / "i18n" / "locales")
+    )
+    embed = ui_helpers.create_settings_embed("Guild", [], language=locale, bot=bot, locale=locale)
+    assert embed.fields[-1].name == expected_header

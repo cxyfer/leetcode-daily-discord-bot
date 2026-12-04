@@ -194,5 +194,6 @@ logs/
 
 # Data
 data/*.db
+data/*.pre-push-redesign.bak
 data/**/*.json
 

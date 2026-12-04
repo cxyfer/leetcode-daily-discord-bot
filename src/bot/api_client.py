@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import math
 import time
 from urllib.parse import quote
 
@@ -16,9 +17,20 @@ class ApiError(Exception):
         super().__init__(f"HTTP {status}: {detail}")
 
 
+class ApiDailyNotFoundError(ApiError):
+    def __init__(self, source: str, date: str | None = None):
+        detail = f"No daily challenge found for source {source}"
+        if date:
+            detail += f" on {date}"
+        super().__init__(404, detail)
+        self.source = source
+        self.date = date
+
+
 class ApiProcessingError(Exception):
-    def __init__(self, detail: str = "Resource is being processed"):
+    def __init__(self, detail: str = "Resource is being processed", retry_after: float | None = None):
         self.detail = detail
+        self.retry_after = retry_after
         super().__init__(detail)
 
 
@@ -121,12 +133,23 @@ class OjApiClient:
             except Exception:
                 raise ApiProcessingError("Invalid response body")
             detail = self._detail_from_body(body)
+            retry_after: float | None = None
+            raw_retry_after = body.get("retry_after") if isinstance(body, dict) else None
+            if raw_retry_after is None:
+                raw_retry_after = resp.headers.get("Retry-After")
+            if raw_retry_after is not None and not isinstance(raw_retry_after, bool):
+                try:
+                    parsed_retry_after = float(raw_retry_after)
+                    if math.isfinite(parsed_retry_after) and parsed_retry_after > 0:
+                        retry_after = parsed_retry_after
+                except (TypeError, ValueError):
+                    retry_after = None
             if isinstance(body, dict):
                 resp_status = body.get("status")
                 job_started = body.get("job_started")
                 if resp_status == "ingestion_required" or (job_started is False and resp_status != "fetching"):
                     raise ApiIngestionRequiredError(detail)
-            raise ApiProcessingError(detail)
+            raise ApiProcessingError(detail, retry_after=retry_after)
         if status == 429:
             retry_after = float(resp.headers.get("Retry-After", 5))
             raise ApiRateLimitError(retry_after)
@@ -206,20 +229,38 @@ class OjApiClient:
             "problems": [legacy_problem],
         }
 
-    async def get_daily(self, domain: str = "com", date: str | None = None) -> dict | None:
-        params = {"domain": domain}
+    async def get_daily(
+        self,
+        domain: str = "com",
+        date: str | None = None,
+        *,
+        source: str | None = None,
+        timeout: int | float | None = None,
+    ) -> dict | None:
+        params = {"source": source} if source else {"domain": domain}
         if date:
             params["date"] = date
-        response = await self._request("GET", "daily", params=params)
+        request_kwargs = {"timeout": aiohttp.ClientTimeout(total=timeout)} if timeout is not None else {}
+        response = await self._request("GET", "daily", params=params, **request_kwargs)
+        if source:
+            if response is None:
+                raise ApiDailyNotFoundError(source, date)
+            if source in {"leetcode.com", "leetcode.cn"}:
+                lc_domain = "cn" if source == "leetcode.cn" else "com"
+                return self._normalize_daily_response(response, lc_domain)
+            return response
         if response is None:
             return None
         return self._normalize_daily_response(response, domain)
 
-    async def get_daily_by_source(self, source: str, date: str | None = None) -> dict | None:
+    async def get_daily_by_source(
+        self, source: str, date: str | None = None, *, timeout: int | float | None = None
+    ) -> dict | None:
         params = {"source": source}
         if date:
             params["date"] = date
-        return await self._request("GET", "daily", params=params)
+        request_kwargs = {"timeout": aiohttp.ClientTimeout(total=timeout)} if timeout is not None else {}
+        return await self._request("GET", "daily", params=params, **request_kwargs)
 
     async def resolve(self, query: str) -> dict | None:
         return await self._request("GET", f"resolve/{quote(query, safe='')}")

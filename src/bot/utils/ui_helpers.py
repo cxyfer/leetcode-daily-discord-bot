@@ -15,10 +15,21 @@ from typing import Any, Dict, List, Optional
 import discord
 import pytz
 
-from bot.api_client import ApiError, ApiNetworkError, ApiProcessingError, ApiRateLimitError
+from bot.api_client import (
+    ApiDailyNotFoundError,
+    ApiError,
+    ApiIngestionRequiredError,
+    ApiNetworkError,
+    ApiProcessingError,
+    ApiRateLimitError,
+    OjApiClient,
+)
 from bot.i18n import I18nService
 from bot.leetcode import generate_history_dates
 
+from .config import DEFAULT_POST_TIME, DEFAULT_TIMEZONE
+from .daily_sources import DAILY_PUSH_SOURCE_LABELS
+from .database import SettingsDatabaseManager
 from .ui_constants import (
     BUTTON_EMOJIS,
     DEFAULT_COLOR,
@@ -761,6 +772,31 @@ def create_submission_view(
     return view
 
 
+def _format_overview_problem_line(problem: Dict[str, Any], max_length: int = MAX_FIELD_LENGTH) -> str:
+    """Format one problem entry for an overview embed field within Discord's field length limit."""
+    emoji = get_problem_emoji(problem)
+    source = problem.get("source", "leetcode")
+    sep = "." if source == "leetcode" else ":"
+    prefix = f"- {emoji} **[{problem['id']}{sep} "
+    rating_suffix = (
+        f" {FIELD_EMOJIS['rating']}{round(problem['rating'])}"
+        if problem.get("rating") and problem["rating"] > 0
+        else ""
+    )
+    suffix = f"]({problem['link']})**{rating_suffix}"
+    title = str(problem["title"])
+    line = f"{prefix}{title}{suffix}"
+    if len(line) <= max_length:
+        return line
+
+    title_budget = max_length - len(prefix) - len(suffix) - 3
+    if title_budget >= 1:
+        line = f"{prefix}{title[:title_budget]}...{suffix}"
+        if len(line) <= max_length:
+            return line
+    return line[: max(0, max_length - 3)] + "..."
+
+
 def create_problems_overview_embed(
     problems: List[Dict[str, Any]],
     domain: str,
@@ -792,26 +828,22 @@ def create_problems_overview_embed(
     if (title or message) and user:
         embed.set_author(name=f"{user.display_name}", icon_url=user.display_avatar.url)
 
-    for i in range(0, len(problems), PROBLEMS_PER_FIELD):
-        chunk = problems[i : i + PROBLEMS_PER_FIELD]
-        field_number = (i // PROBLEMS_PER_FIELD) + 1
+    formatted_lines = [_format_overview_problem_line(problem) for problem in problems]
+    chunks: list[list[str]] = []
+    current_chunk: list[str] = []
+    for line in formatted_lines:
+        candidate = "\n".join([*current_chunk, line])
+        if current_chunk and (len(current_chunk) >= PROBLEMS_PER_FIELD or len(candidate) > MAX_FIELD_LENGTH):
+            chunks.append(current_chunk)
+            current_chunk = [line]
+        else:
+            current_chunk.append(line)
+    if current_chunk:
+        chunks.append(current_chunk)
 
-        problem_lines = []
-        for problem in chunk:
-            emoji = get_problem_emoji(problem)
-            source = problem.get("source", "leetcode")
-
-            if source == "leetcode":
-                line = f"- {emoji} **[{problem['id']}. {problem['title']}]({problem['link']})**"
-            else:
-                line = f"- {emoji} **[{problem['id']}: {problem['title']}]({problem['link']})**"
-            if problem.get("rating") and problem["rating"] > 0:
-                line += f" {FIELD_EMOJIS['rating']}{round(problem['rating'])}"
-
-            problem_lines.append(line)
-
-        problems_emoji = FIELD_EMOJIS["problems"]
-        if len(problems) <= PROBLEMS_PER_FIELD:
+    problems_emoji = FIELD_EMOJIS["problems"]
+    for field_number, problem_lines in enumerate(chunks, start=1):
+        if len(chunks) == 1:
             problems_label = i18n.t("ui.embed.problems", locale) if i18n else "Problems"
             field_name = f"{problems_emoji} {problems_label}"
         else:
@@ -885,15 +917,12 @@ def create_problems_overview_view(
 
 def create_settings_embed(
     guild_name: str,
-    channel_mention: str,
-    role_mention: str,
-    post_time: str,
-    timezone: str,
+    pushes: list[dict[str, Any]],
     language: str = "zh-TW",
     bot: Any = None,
     locale: str = "zh-TW",
 ) -> discord.Embed:
-    """Create an embed for server settings display"""
+    """Create an embed for guild language and source-specific push settings."""
     i18n = bot.i18n if bot else None
     title = i18n.t("ui.settings.title", locale, guild_name=guild_name) if i18n else f"{guild_name} Settings"
     embed = discord.Embed(title=title, color=DEFAULT_COLOR)
@@ -903,12 +932,30 @@ def create_settings_embed(
     time_label = i18n.t("ui.settings.time", locale) if i18n else "Post Time"
     language_label = i18n.t("ui.settings.language", locale) if i18n else "Language"
 
-    embed.add_field(name=channel_label, value=channel_mention, inline=False)
-    embed.add_field(name=role_label, value=role_mention, inline=False)
-    embed.add_field(name=time_label, value=f"{post_time} ({timezone})", inline=False)
-
     language_display = i18n.t(f"locale.{language}", locale) if i18n else language
     embed.add_field(name=language_label, value=language_display, inline=False)
+
+    if not pushes:
+        pushes_label = i18n.t("ui.settings.daily_pushes", locale) if i18n else "Daily Pushes"
+        no_pushes = i18n.t("ui.settings.no_pushes", locale) if i18n else "No daily pushes configured"
+        embed.add_field(name=pushes_label, value=no_pushes, inline=False)
+        return embed
+
+    for push in pushes:
+        source = push.get("source", "")
+        source_label = DAILY_PUSH_SOURCE_LABELS.get(source, source)
+        channel_mention = push.get("channel_mention", str(push.get("channel_id", "")))
+        role_mention = push.get("role_mention", i18n.t("ui.settings.not_set", locale) if i18n else "Not set")
+        post_time = push.get("post_time", DEFAULT_POST_TIME)
+        timezone_name = push.get("timezone", DEFAULT_TIMEZONE)
+        value = "\n".join(
+            [
+                f"**{channel_label}**: {channel_mention}",
+                f"**{role_label}**: {role_mention}",
+                f"**{time_label}**: {post_time} ({timezone_name})",
+            ]
+        )
+        embed.add_field(name=source_label, value=value, inline=False)
 
     return embed
 
@@ -1042,8 +1089,33 @@ def _prune_expired_daily_payloads(
         cache.pop(key, None)
 
 
+def _get_daily_history_state(
+    bot: Any,
+) -> tuple[
+    dict[tuple[str, str], tuple[float, List[Dict[str, Any]]]], dict[tuple[str, str], asyncio.Task], asyncio.Lock
+]:
+    cache = getattr(bot, "_daily_history_cache", None)
+    if cache is None:
+        cache = {}
+        setattr(bot, "_daily_history_cache", cache)
+
+    in_flight = getattr(bot, "_daily_history_in_flight", None)
+    if in_flight is None:
+        in_flight = {}
+        setattr(bot, "_daily_history_in_flight", in_flight)
+
+    lock = getattr(bot, "_daily_history_lock", None)
+    running_loop = asyncio.get_running_loop()
+    if lock is None or getattr(bot, "_daily_history_lock_loop", None) is not running_loop:
+        lock = asyncio.Lock()
+        setattr(bot, "_daily_history_lock", lock)
+        setattr(bot, "_daily_history_lock_loop", running_loop)
+
+    return cache, in_flight, lock
+
+
 async def _fetch_daily_history(bot: Any, domain: str, anchor_date: str) -> List[Dict[str, Any]]:
-    """Fetch daily challenge history for the same day in previous years."""
+    """Fetch daily challenge history for the same day in previous years, deduplicated per (domain, anchor_date)."""
     try:
         history_dates = generate_history_dates(anchor_date)
     except Exception:
@@ -1051,22 +1123,62 @@ async def _fetch_daily_history(bot: Any, domain: str, anchor_date: str) -> List[
     if not history_dates:
         return []
 
-    sem = asyncio.Semaphore(5)
+    history_key = (domain, anchor_date)
+    cache, in_flight, lock = _get_daily_history_state(bot)
 
-    async def fetch_one(d: str):
-        async with sem:
-            try:
-                return await bot.api.get_daily(domain, d)
-            except Exception:
-                return None
+    async def fetch_history_work() -> tuple[List[Dict[str, Any]], bool]:
+        sem = asyncio.Semaphore(5)
 
-    results = await asyncio.gather(*[fetch_one(d) for d in history_dates])
-    history_problems = []
-    for requested_date, response in zip(history_dates, results):
-        problem = _get_primary_daily_problem(response)
-        if problem:
-            problem.setdefault("date", requested_date)
-            history_problems.append(problem)
+        async def fetch_one(d: str) -> tuple[Any, bool]:
+            async with sem:
+                try:
+                    return await bot.api.get_daily(domain, d), False
+                except ApiDailyNotFoundError:
+                    return None, False
+                except Exception:
+                    return None, True
+
+        try:
+            results = await asyncio.gather(*[fetch_one(d) for d in history_dates])
+            history_problems = []
+            had_transient_error = False
+            for requested_date, (response, failed) in zip(history_dates, results):
+                if failed:
+                    had_transient_error = True
+                    continue
+                problem = _get_primary_daily_problem(response)
+                if problem:
+                    problem.setdefault("date", requested_date)
+                    history_problems.append(problem)
+            return history_problems, not had_transient_error
+        finally:
+            current_task = asyncio.current_task()
+            async with lock:
+                if in_flight.get(history_key) is current_task:
+                    in_flight.pop(history_key, None)
+
+    async with lock:
+        now = time.monotonic()
+        _prune_expired_daily_payloads(cache, now)
+
+        cached = cache.get(history_key)
+        if cached:
+            return cached[1]
+
+        task = in_flight.get(history_key)
+        if task is not None and task.done():
+            in_flight.pop(history_key, None)
+            task = None
+        if task is None:
+            task = asyncio.create_task(fetch_history_work())
+            in_flight[history_key] = task
+
+    history_problems, cacheable = await asyncio.shield(task)
+    if cacheable:
+        async with lock:
+            inserted_at = time.monotonic()
+            _prune_expired_daily_payloads(cache, inserted_at)
+            cache[history_key] = (inserted_at, history_problems)
     return history_problems
 
 
@@ -1077,13 +1189,28 @@ async def _fetch_daily_payload(
     fallback_date: str,
     *,
     source: str | None = None,
+    prefer_get_daily: bool = False,
+    request_timeout: float | None = None,
 ) -> dict[str, Any] | None:
-    if source is not None:
-        daily_response = await bot.api.get_daily_by_source(source, date_str)
-    elif date_str:
-        daily_response = await bot.api.get_daily(domain, date_str)
-    else:
-        daily_response = await bot.api.get_daily(domain)
+    is_leetcode_source = source is None or source in {"leetcode.com", "leetcode.cn"}
+    effective_domain = "cn" if source == "leetcode.cn" else domain
+
+    try:
+        if source is not None:
+            timeout_kwargs = {"timeout": request_timeout} if request_timeout is not None else {}
+            if prefer_get_daily or getattr(bot.api, "get_daily_by_source", None) is None:
+                if date_str:
+                    daily_response = await bot.api.get_daily(date=date_str, source=source, **timeout_kwargs)
+                else:
+                    daily_response = await bot.api.get_daily(source=source, **timeout_kwargs)
+            else:
+                daily_response = await bot.api.get_daily_by_source(source, date_str, **timeout_kwargs)
+        elif date_str:
+            daily_response = await bot.api.get_daily(domain, date_str)
+        else:
+            daily_response = await bot.api.get_daily(domain)
+    except ApiDailyNotFoundError:
+        return None
 
     problems = _get_daily_problems(daily_response)
     if not problems:
@@ -1104,7 +1231,7 @@ async def _fetch_daily_payload(
         return None
 
     resolved_date = daily_response.get("date") or date_str or fallback_date
-    if source is not None:
+    if not is_leetcode_source:
         return {
             "challenge_info": problems[0],
             "problems": problems,
@@ -1113,13 +1240,13 @@ async def _fetch_daily_payload(
             "daily_source": daily_response.get("source") or source,
         }
 
-    history_problems = await _fetch_daily_history(bot, domain, resolved_date)
+    history_problems = await _fetch_daily_history(bot, effective_domain, resolved_date)
     return {
         "challenge_info": problems[0],
         "problems": problems,
         "history_problems": history_problems,
         "resolved_date": resolved_date,
-        "daily_source": daily_response.get("source") or f"leetcode.{domain}",
+        "daily_source": daily_response.get("source") or f"leetcode.{effective_domain}",
     }
 
 
@@ -1129,21 +1256,35 @@ async def get_daily_payload(
     date_str: str | None = None,
     *,
     source: str | None = None,
+    prefer_get_daily: bool = False,
+    request_timeout: float | None = None,
 ) -> dict[str, Any] | None:
-    target_key = f"source:{source}" if source is not None else f"domain:{domain}"
-    fallback_timezone = pytz.timezone("Asia/Taipei") if source is not None else pytz.UTC
+    is_leetcode_source = source is None or source in {"leetcode.com", "leetcode.cn"}
+    effective_domain = "cn" if source == "leetcode.cn" else domain
+    target_key = f"domain:{effective_domain}" if is_leetcode_source else f"source:{source}"
+    fallback_timezone = pytz.timezone("Asia/Taipei") if not is_leetcode_source else pytz.UTC
     fallback_date = datetime.now(fallback_timezone).strftime("%Y-%m-%d")
     cache_key = (target_key, date_str or f"{_CURRENT_DAILY_PAYLOAD_KEY}:{fallback_date}")
+    request_mode = "source" if (prefer_get_daily or not is_leetcode_source) else "domain"
+    inflight_key = (cache_key, request_mode, request_timeout)
     cache, in_flight, lock = _get_daily_payload_state(bot)
 
     async def fetch_and_cleanup() -> dict[str, Any] | None:
         try:
-            return await _fetch_daily_payload(bot, domain, date_str, fallback_date, source=source)
+            return await _fetch_daily_payload(
+                bot,
+                domain,
+                date_str,
+                fallback_date,
+                source=source,
+                prefer_get_daily=prefer_get_daily,
+                request_timeout=request_timeout,
+            )
         finally:
             current_task = asyncio.current_task()
             async with lock:
-                if in_flight.get(cache_key) is current_task:
-                    in_flight.pop(cache_key, None)
+                if in_flight.get(inflight_key) is current_task:
+                    in_flight.pop(inflight_key, None)
 
     async with lock:
         now = time.monotonic()
@@ -1153,13 +1294,13 @@ async def get_daily_payload(
         if cached:
             return cached[1]
 
-        task = in_flight.get(cache_key)
+        task = in_flight.get(inflight_key)
         if task is not None and task.done():
-            in_flight.pop(cache_key, None)
+            in_flight.pop(inflight_key, None)
             task = None
         if task is None:
             task = asyncio.create_task(fetch_and_cleanup())
-            in_flight[cache_key] = task
+            in_flight[inflight_key] = task
 
     payload = await asyncio.shield(task)
 
@@ -1183,6 +1324,9 @@ async def send_daily_challenge(
     ephemeral: bool = True,
     guild_locale: str = None,
     date_str: str | None = None,
+    daily_source: str | None = None,
+    expected_push_version: str | None = None,
+    expected_schedule: tuple[str, str] | None = None,
 ):
     """Fetches and sends the daily challenge via API."""
     if interaction:
@@ -1194,34 +1338,166 @@ async def send_daily_challenge(
     i18n = bot.i18n
 
     try:
-        logger.info("Attempting to send daily challenge. Domain: %s, Channel: %s", domain, channel_id)
+        logger.info(
+            "Attempting to send daily challenge. Domain: %s, Source: %s, Channel: %s",
+            domain,
+            daily_source,
+            channel_id,
+        )
 
-        payload = await get_daily_payload(bot, domain, date_str)
-        if not payload:
-            logger.error("No daily challenge for domain %s", domain)
+        request_timeout: float | None = None
+        if daily_source and not interaction and isinstance(getattr(bot, "api", None), OjApiClient):
+            request_timeout = max(getattr(bot.api, "_timeout", 10), 25)
+
+        payload = await get_daily_payload(
+            bot,
+            domain,
+            date_str,
+            source=daily_source,
+            prefer_get_daily=bool(daily_source),
+            request_timeout=request_timeout,
+        )
+        if payload is None:
+            if daily_source and not interaction:
+                raise ApiDailyNotFoundError(daily_source, date_str)
+            logger.error("No daily challenge for domain %s, source %s", domain, daily_source)
+            if interaction:
+                await interaction.followup.send(i18n.t("ui.embed.not_found", locale), ephemeral=ephemeral)
+            return None
+        if not payload.get("challenge_info"):
+            logger.error("Empty daily challenge payload for domain %s, source %s", domain, daily_source)
             if interaction:
                 await interaction.followup.send(i18n.t("ui.embed.not_found", locale), ephemeral=ephemeral)
             return None
 
         challenge_info = payload["challenge_info"]
-        logger.info("Got daily challenge: %s. %s for domain %s", challenge_info["id"], challenge_info["title"], domain)
-
-        embed = await create_problem_embed(
-            problem_info=challenge_info,
-            bot=bot,
-            domain=domain,
-            is_daily=True,
-            date_str=date_str or payload.get("resolved_date"),
-            history_problems=payload["history_problems"],
-            locale=locale,
+        problems = payload.get("problems") or [challenge_info]
+        logger.info(
+            "Got daily challenge with %s problem(s) for domain %s, source %s",
+            len(problems),
+            domain,
+            daily_source,
         )
-        view = await create_problem_view(problem_info=challenge_info, bot=bot, domain=domain, locale=locale)
+
+        if len(problems) > 1:
+            source_label = DAILY_PUSH_SOURCE_LABELS.get(
+                daily_source or payload.get("daily_source"),
+                daily_source or payload.get("daily_source") or "Daily",
+            )
+            embed = create_problems_overview_embed(
+                problems,
+                domain,
+                source_label=source_label,
+                footer_icon_url=get_source_logo_url(problems[0].get("source")),
+                bot=bot,
+                locale=locale,
+            )
+            view = create_problems_overview_view(problems, domain)
+            if view is None or not is_embed_within_limits(embed):
+                logger.error(
+                    "Daily overview payload exceeded Discord limits for domain %s, source %s",
+                    domain,
+                    daily_source,
+                )
+                if interaction:
+                    await interaction.followup.send(
+                        i18n.t("daily_extra.payload_too_large", locale),
+                        ephemeral=ephemeral,
+                    )
+                return None
+        else:
+            footer_text = None
+            resolved_date = date_str or payload.get("resolved_date")
+            if daily_source and daily_source not in {"leetcode.com", "leetcode.cn"}:
+                resolved_source_label = DAILY_PUSH_SOURCE_LABELS.get(daily_source, daily_source)
+                footer_text = i18n.t(
+                    "daily_extra.daily_footer",
+                    locale,
+                    source_label=resolved_source_label,
+                    date=resolved_date or "",
+                )
+            embed = await create_problem_embed(
+                problem_info=challenge_info,
+                bot=bot,
+                domain=domain,
+                is_daily=True,
+                date_str=resolved_date,
+                history_problems=payload["history_problems"],
+                locale=locale,
+                footer_text=footer_text,
+            )
+            view = await create_problem_view(problem_info=challenge_info, bot=bot, domain=domain, locale=locale)
 
         if interaction:
             await interaction.followup.send(embed=embed, view=view, ephemeral=ephemeral)
         elif channel_id:
             target_channel = bot.get_channel(channel_id)
             if target_channel:
+                db = getattr(bot, "db", None)
+                guild_id = getattr(getattr(target_channel, "guild", None), "id", None)
+                active_source = daily_source or f"leetcode.{domain}"
+                if (
+                    db is not None
+                    and isinstance(guild_id, int)
+                    and active_source in DAILY_PUSH_SOURCE_LABELS
+                    and (isinstance(db, SettingsDatabaseManager) or callable(getattr(db, "get_daily_push", None)))
+                ):
+                    live_version = None
+                    if isinstance(db, SettingsDatabaseManager):
+                        current_push, live_version = db.get_daily_push_with_version(guild_id, active_source)
+                    else:
+                        current_push = db.get_daily_push(guild_id, active_source)
+                        if callable(getattr(db, "get_daily_push_version", None)):
+                            live_version = db.get_daily_push_version(guild_id, active_source)
+
+                    if current_push is None or (isinstance(current_push, dict) and not current_push.get("channel_id")):
+                        logger.info(
+                            "Skipping daily delivery for guild %s, source %s: push was removed",
+                            guild_id,
+                            active_source,
+                        )
+                        return None
+
+                    if expected_schedule is not None and isinstance(current_push, dict):
+                        live_schedule = (
+                            current_push.get("post_time", DEFAULT_POST_TIME),
+                            current_push.get("timezone", DEFAULT_TIMEZONE),
+                        )
+                        if live_schedule != expected_schedule:
+                            logger.info(
+                                "Skipping stale daily delivery for guild %s, source %s: schedule timing changed",
+                                guild_id,
+                                active_source,
+                            )
+                            return None
+                        live_channel_id = current_push["channel_id"]
+                        role_id = current_push.get("role_id")
+                        if live_channel_id != channel_id:
+                            channel_id = live_channel_id
+                            target_channel = bot.get_channel(channel_id)
+                            if not target_channel:
+                                logger.error("Could not find updated channel %s", channel_id)
+                                return None
+                    else:
+                        if isinstance(current_push, dict) and (
+                            current_push.get("channel_id") != channel_id or current_push.get("role_id") != role_id
+                        ):
+                            logger.info(
+                                "Skipping daily delivery for guild %s, source %s: push was removed or changed",
+                                guild_id,
+                                active_source,
+                            )
+                            return None
+                        if expected_push_version is not None and (
+                            live_version is None
+                            or (isinstance(live_version, str) and live_version != expected_push_version)
+                        ):
+                            logger.info(
+                                "Skipping stale daily delivery for guild %s, source %s: push version changed",
+                                guild_id,
+                                active_source,
+                            )
+                            return None
                 content_msg = ""
                 if role_id:
                     role = target_channel.guild.get_role(role_id)
@@ -1242,6 +1518,18 @@ async def send_daily_challenge(
 
         return challenge_info
 
+    except ApiDailyNotFoundError:
+        logger.info("No daily challenge available for source %s", daily_source)
+        if interaction:
+            await interaction.followup.send(i18n.t("ui.embed.not_found", locale), ephemeral=ephemeral)
+            return None
+        raise
+    except ApiIngestionRequiredError:
+        logger.warning("Upstream requires ingestion for domain %s, source %s", domain, daily_source)
+        if interaction:
+            await send_api_error(interaction, "ingestion_required", bot, ephemeral=ephemeral)
+            return None
+        raise
     except (ApiProcessingError, ApiRateLimitError) as e:
         logger.warning("API error in send_daily_challenge: %s", e)
         if interaction:

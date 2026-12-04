@@ -1,5 +1,7 @@
 # tests/test_interaction_handler.py
 import asyncio
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
@@ -8,7 +10,11 @@ from discord.ext import commands
 
 from bot.api_client import ApiEmbeddingError, ApiEmbeddingTimeoutError, ApiError, ApiNetworkError
 from bot.cogs import interaction_handler_cog as interaction_handler_module
+from bot.cogs import slash_commands_cog as slash_module
 from bot.cogs.interaction_handler_cog import InteractionHandlerCog
+from bot.cogs.slash_commands_cog import SlashCommandsCog
+from bot.i18n import I18nService
+from bot.utils.database import SettingsDatabaseManager
 from bot.utils.ui_helpers import create_similar_results_message
 
 
@@ -32,6 +38,8 @@ class TestInteractionHandler:
         bot.i18n = MagicMock()
         bot.i18n.t = MagicMock(side_effect=lambda key, locale, **kwargs: key.replace(".", "_"))
         bot.i18n.resolve_locale = MagicMock(return_value="zh-TW")
+        bot.db = MagicMock()
+        bot.reschedule_daily_challenge = AsyncMock()
         return bot
 
     @pytest.fixture
@@ -103,6 +111,109 @@ class TestInteractionHandler:
 
         # Cleanup non-existent request should not raise error
         await cog._cleanup_request(request_key)  # Should use discard, not remove
+
+    @pytest.mark.asyncio
+    async def test_config_remove_confirm_deletes_and_reschedules_only_selected_source(
+        self, cog, mock_bot, mock_interaction, monkeypatch
+    ):
+        monkeypatch.setattr(interaction_handler_module.time, "time", lambda: 100)
+        mock_bot.db.delete_daily_push.return_value = True
+        mock_interaction.user.guild_permissions.manage_guild = True
+        mock_interaction.data = {
+            "custom_id": "config_remove_confirm|987654321|123456789|200|sheep",
+        }
+
+        await cog.on_interaction(mock_interaction)
+
+        mock_bot.db.delete_daily_push.assert_called_once_with(987654321, "sheep")
+        mock_bot.db.delete_server_settings.assert_not_called()
+        mock_bot.reschedule_daily_challenge.assert_awaited_once_with(
+            987654321,
+            "config_remove",
+            source="sheep",
+        )
+        mock_interaction.response.edit_message.assert_awaited_once_with(
+            content="errors_remove_success",
+            embed=None,
+            view=None,
+        )
+
+    @pytest.mark.asyncio
+    async def test_config_remove_cancel_does_not_delete(self, cog, mock_bot, mock_interaction, monkeypatch):
+        monkeypatch.setattr(interaction_handler_module.time, "time", lambda: 100)
+        mock_interaction.data = {
+            "custom_id": "config_remove_cancel|987654321|123456789|200|0x3f",
+        }
+
+        await cog.on_interaction(mock_interaction)
+
+        mock_bot.db.delete_daily_push.assert_not_called()
+        mock_bot.reschedule_daily_challenge.assert_not_awaited()
+        mock_interaction.response.edit_message.assert_awaited_once_with(
+            content="errors_remove_cancelled",
+            embed=None,
+            view=None,
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("custom_id", "expected_message"),
+        [
+            ("config_remove_confirm|987654321|123456789|200", "errors_remove_invalid_action"),
+            ("config_remove_confirm|bad|123456789|200|sheep", "errors_remove_invalid_action"),
+            ("config_remove_confirm|987654321|123456789|200|unknown", "errors_remove_invalid_action"),
+            ("config_remove_confirm|111|123456789|200|sheep", "errors_remove_invalid_action"),
+            ("config_remove_confirm|987654321|111|200|sheep", "errors_remove_wrong_user"),
+            ("config_remove_confirm|987654321|123456789|99|sheep", "errors_remove_expired"),
+        ],
+    )
+    async def test_config_remove_rejects_invalid_context(
+        self,
+        cog,
+        mock_bot,
+        mock_interaction,
+        monkeypatch,
+        custom_id,
+        expected_message,
+    ):
+        monkeypatch.setattr(interaction_handler_module.time, "time", lambda: 100)
+        mock_interaction.data = {"custom_id": custom_id}
+
+        await cog.on_interaction(mock_interaction)
+
+        mock_interaction.response.send_message.assert_awaited_once_with(expected_message, ephemeral=True)
+        mock_bot.db.delete_daily_push.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_config_remove_requires_manage_guild_permission(self, cog, mock_bot, mock_interaction, monkeypatch):
+        monkeypatch.setattr(interaction_handler_module.time, "time", lambda: 100)
+        mock_interaction.user.guild_permissions.manage_guild = False
+        mock_interaction.data = {
+            "custom_id": "config_remove_confirm|987654321|123456789|200|leetcode.com",
+        }
+
+        await cog.on_interaction(mock_interaction)
+
+        mock_interaction.response.send_message.assert_awaited_once_with(
+            "errors_remove_permission_denied",
+            ephemeral=True,
+        )
+        mock_bot.db.delete_daily_push.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_legacy_config_reset_routing_remains_whole_guild(self, cog, mock_bot, mock_interaction, monkeypatch):
+        monkeypatch.setattr(interaction_handler_module.time, "time", lambda: 100)
+        mock_bot.db.delete_server_settings.return_value = True
+        mock_interaction.user.guild_permissions.manage_guild = True
+        mock_interaction.data = {
+            "custom_id": "config_reset_confirm|987654321|123456789|200",
+        }
+
+        await cog.on_interaction(mock_interaction)
+
+        mock_bot.db.delete_server_settings.assert_called_once_with(987654321)
+        mock_bot.db.delete_daily_push.assert_not_called()
+        mock_bot.reschedule_daily_challenge.assert_awaited_once_with(987654321, "config_reset")
 
     @pytest.mark.asyncio
     async def test_concurrent_requests_atomic(self, cog, mock_interaction):
@@ -423,6 +534,156 @@ class TestInteractionHandler:
         assert "view" in kwargs
         assert kwargs["embed"].title.startswith("🔴 P1001:")
         assert kwargs["view"].children[0].custom_id == "problem|luogu|P1001|desc"
+
+
+@pytest.mark.asyncio
+async def test_config_remove_rejects_recreated_push_and_formats_expired_source(tmp_path, monkeypatch):
+    db = SettingsDatabaseManager(tmp_path / "remove-version.sqlite")
+    assert db.set_daily_push(987654321, "sheep", 111)
+    i18n = I18nService(locales_dir=Path(__file__).resolve().parents[1] / "src" / "bot" / "i18n" / "locales")
+
+    bot = MagicMock(spec=commands.Bot)
+    bot.db = db
+    bot.i18n = i18n
+    bot.config = SimpleNamespace(default_locale="zh-TW")
+    bot.get_channel.side_effect = lambda ch_id: SimpleNamespace(mention=f"<#{ch_id}>")
+    bot.reschedule_daily_challenge = AsyncMock()
+
+    interaction = AsyncMock(spec=discord.Interaction)
+    interaction.guild = MagicMock()
+    interaction.guild.id = 987654321
+    interaction.guild.name = "Test Guild"
+    interaction.guild.get_role.return_value = None
+    interaction.user = MagicMock()
+    interaction.user.id = 123456789
+    interaction.user.guild_permissions.manage_guild = True
+    interaction.guild_locale = None
+    interaction.locale = discord.Locale.american_english
+    interaction.response = AsyncMock()
+
+    monkeypatch.setattr(slash_module.time, "time", lambda: 100)
+    await SlashCommandsCog(bot).config_command.callback(
+        SlashCommandsCog(bot),
+        interaction,
+        channel=None,
+        role=None,
+        post_time=None,
+        timezone=None,
+        clear_role=False,
+        language=None,
+        reset=False,
+        source="sheep",
+        remove=True,
+    )
+    confirm_custom_id = interaction.response.send_message.await_args.kwargs["view"].children[0].custom_id
+    assert len(confirm_custom_id.split("|")) == 6
+
+    # Another admin deletes and recreates the sheep push in the meantime
+    assert db.delete_daily_push(987654321, "sheep")
+    assert db.set_daily_push(987654321, "sheep", 222)
+
+    handler = InteractionHandlerCog(bot)
+    click = AsyncMock(spec=discord.Interaction)
+    click.type = discord.InteractionType.component
+    click.guild = interaction.guild
+    click.guild_locale = None
+    click.locale = discord.Locale.american_english
+    click.user = interaction.user
+    click.response = AsyncMock()
+    click.data = {"custom_id": confirm_custom_id}
+
+    monkeypatch.setattr(interaction_handler_module.time, "time", lambda: 150)
+    await handler.on_interaction(click)
+
+    assert db.get_daily_push(987654321, "sheep")["channel_id"] == 222
+    assert "source:sheep remove:True" in click.response.send_message.await_args.args[0]
+    bot.reschedule_daily_challenge.assert_not_awaited()
+
+    # Expired button also includes source:sheep in all locales
+    monkeypatch.setattr(interaction_handler_module.time, "time", lambda: 300)
+    click_expired = AsyncMock(spec=discord.Interaction)
+    click_expired.type = discord.InteractionType.component
+    click_expired.guild = interaction.guild
+    click_expired.guild_locale = None
+    click_expired.locale = discord.Locale.taiwan_chinese
+    click_expired.user = interaction.user
+    click_expired.response = AsyncMock()
+    click_expired.data = {"custom_id": confirm_custom_id}
+
+    await handler.on_interaction(click_expired)
+    assert "source:sheep remove:True" in click_expired.response.send_message.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_remove_confirm_sqlite_error_and_unversioned_rejection(tmp_path, monkeypatch):
+    import sqlite3
+
+    from bot.utils.database import SettingsDatabaseManager
+
+    db_path = tmp_path / "remove_confirm.db"
+    db = SettingsDatabaseManager(db_path)
+    assert db.set_daily_push(123, "sheep", 456) is True
+    _, version = db.get_daily_push_with_version(123, "sheep")
+    assert version is not None
+
+    bot = AsyncMock()
+    bot.db = db
+    bot.config = AsyncMock()
+    bot.config.default_locale = "en-US"
+    bot.reschedule_daily_challenge = AsyncMock()
+    bot.i18n = AsyncMock()
+    bot.i18n.resolve_locale = lambda **_kw: "en-US"
+    bot.i18n.t = lambda key, *_a, **_kw: key
+
+    handler = interaction_handler_module.InteractionHandlerCog(bot)
+    monkeypatch.setattr(interaction_handler_module.time, "time", lambda: 100)
+
+    guild = AsyncMock(spec=discord.Guild)
+    guild.id = 123
+    user = AsyncMock(spec=discord.Member)
+    user.id = 456
+    user.guild_permissions = discord.Permissions(manage_guild=True)
+
+    # 5-part unversioned custom_id is rejected when real SettingsDatabaseManager is used
+    unversioned_click = AsyncMock(spec=discord.Interaction)
+    unversioned_click.type = discord.InteractionType.component
+    unversioned_click.guild = guild
+    unversioned_click.guild_locale = None
+    unversioned_click.locale = discord.Locale.american_english
+    unversioned_click.user = user
+    unversioned_click.response = AsyncMock()
+    unversioned_click.data = {"custom_id": "config_remove_confirm|123|456|200|sheep"}
+
+    await handler.on_interaction(unversioned_click)
+    assert unversioned_click.response.send_message.await_args.args[0] == "errors.remove.invalid_action"
+    assert db.get_daily_push(123, "sheep") is not None
+
+    # SQLite trigger abort surfaces errors.remove.error instead of errors.remove.stale
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """
+        CREATE TRIGGER abort_push_delete
+        BEFORE DELETE ON daily_push_settings
+        BEGIN
+            SELECT RAISE(ABORT, 'blocked');
+        END;
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    versioned_click = AsyncMock(spec=discord.Interaction)
+    versioned_click.type = discord.InteractionType.component
+    versioned_click.guild = guild
+    versioned_click.guild_locale = None
+    versioned_click.locale = discord.Locale.american_english
+    versioned_click.user = user
+    versioned_click.response = AsyncMock()
+    versioned_click.data = {"custom_id": f"config_remove_confirm|123|456|200|sheep|{version}"}
+
+    await handler.on_interaction(versioned_click)
+    assert versioned_click.response.send_message.await_args.args[0] == "errors.remove.error"
+    assert db.get_daily_push(123, "sheep") is not None
 
 
 if __name__ == "__main__":
