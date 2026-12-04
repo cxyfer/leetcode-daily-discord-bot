@@ -570,3 +570,35 @@ def test_is_embed_within_limits_enforces_individual_discord_limits():
     overlong_author = discord.Embed(title="Ok")
     overlong_author.set_author(name="A" * 257)
     assert is_embed_within_limits(overlong_author) is False
+
+
+@pytest.mark.asyncio
+async def test_inflight_separates_manual_domain_from_scheduled_source_but_shares_cache(monkeypatch):
+    bot = _make_bot()
+    manual_started = asyncio.Event()
+    release_manual = asyncio.Event()
+    calls = []
+
+    async def get_daily(*args, source=None, **_kwargs):
+        calls.append((args, source))
+        if source is None:
+            manual_started.set()
+            await release_manual.wait()
+            return _daily_response("2026-06-03", "com")
+        return _daily_response("2026-06-03", "com")
+
+    bot.api.get_daily = AsyncMock(side_effect=get_daily)
+    monkeypatch.setattr(ui_helpers, "generate_history_dates", lambda _anchor: [])
+
+    manual_task = asyncio.create_task(get_daily_payload(bot, domain="com", date_str="2026-06-03"))
+    await manual_started.wait()
+    scheduled_payload = await get_daily_payload(
+        bot, domain="com", date_str="2026-06-03", source="leetcode.com", prefer_get_daily=True
+    )
+    release_manual.set()
+    manual_payload = await manual_task
+
+    assert len(calls) == 2
+    assert scheduled_payload["daily_source"] == "leetcode.com"
+    assert manual_payload["daily_source"] == "leetcode.com"
+    assert await get_daily_payload(bot, domain="com", date_str="2026-06-03") is manual_payload

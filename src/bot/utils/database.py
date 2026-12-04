@@ -1,8 +1,8 @@
 import contextlib
-import hashlib
 import json
 import logging
 import os
+import secrets
 import sqlite3
 import time
 from collections.abc import Iterator
@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS daily_push_settings (
     role_id INTEGER,
     post_time TEXT NOT NULL DEFAULT '00:00',
     timezone TEXT NOT NULL DEFAULT 'UTC',
+    version TEXT NOT NULL DEFAULT '',
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (server_id, source),
@@ -76,7 +77,7 @@ class SettingsDatabaseManager:
 
     @staticmethod
     def _table_columns(connection: sqlite3.Connection, table_name: str) -> set[str]:
-        return {row[1] for row in connection.execute(f'PRAGMA table_info("{table_name}")')}
+        return {row[1] for row in connection.execute(f'PRAGMA table_info("{table_name}")').fetchall()}
 
     def _has_legacy_server_settings(self, connection: sqlite3.Connection) -> bool:
         if not self._table_exists(connection, "server_settings"):
@@ -84,10 +85,14 @@ class SettingsDatabaseManager:
         columns = self._table_columns(connection, "server_settings")
         return bool({"channel_id", "role_id", "post_time", "timezone"} & columns)
 
-    @staticmethod
-    def _create_settings_tables(connection: sqlite3.Connection) -> None:
+    @classmethod
+    def _create_settings_tables(cls, connection: sqlite3.Connection) -> None:
         connection.execute(SERVER_SETTINGS_SCHEMA)
         connection.execute(DAILY_PUSH_SETTINGS_SCHEMA)
+        columns = cls._table_columns(connection, "daily_push_settings")
+        if columns and "version" not in columns:
+            connection.execute("ALTER TABLE daily_push_settings ADD COLUMN version TEXT NOT NULL DEFAULT ''")
+        connection.execute("UPDATE daily_push_settings SET version = lower(hex(randomblob(6))) WHERE version = ''")
 
     def _create_migration_backup(self, connection: sqlite3.Connection) -> Path:
         timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
@@ -144,9 +149,13 @@ class SettingsDatabaseManager:
             # not retarget its foreign key to legacy_server_settings.
             preserved_pushes: list[tuple] = []
             if self._table_exists(connection, "daily_push_settings"):
+                preserved_columns = self._table_columns(connection, "daily_push_settings")
+                version_expr = "version" if "version" in preserved_columns else "lower(hex(randomblob(6)))"
                 preserved_pushes = connection.execute(
-                    """
-                    SELECT server_id, source, channel_id, role_id, post_time, timezone, created_at, updated_at
+                    f"""
+                    SELECT
+                        server_id, source, channel_id, role_id, post_time, timezone,
+                        {version_expr}, created_at, updated_at
                     FROM daily_push_settings
                     """
                 ).fetchall()
@@ -190,7 +199,7 @@ class SettingsDatabaseManager:
             connection.execute(
                 f"""
                 INSERT INTO daily_push_settings
-                    (server_id, source, channel_id, role_id, post_time, timezone, created_at, updated_at)
+                    (server_id, source, channel_id, role_id, post_time, timezone, version, created_at, updated_at)
                 SELECT
                     server_id,
                     ?,
@@ -198,6 +207,7 @@ class SettingsDatabaseManager:
                     {column_or_default("role_id", "NULL")},
                     {column_or_default("post_time", "'00:00'")},
                     {column_or_default("timezone", "'UTC'")},
+                    lower(hex(randomblob(6))),
                     {column_or_default("created_at", "CURRENT_TIMESTAMP")},
                     {column_or_default("updated_at", "CURRENT_TIMESTAMP")}
                 FROM legacy_server_settings
@@ -212,9 +222,11 @@ class SettingsDatabaseManager:
                 if valid_preserved:
                     connection.executemany(
                         """
-                        INSERT OR IGNORE INTO daily_push_settings
-                            (server_id, source, channel_id, role_id, post_time, timezone, created_at, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        INSERT OR IGNORE INTO daily_push_settings (
+                            server_id, source, channel_id, role_id, post_time, timezone,
+                            version, created_at, updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         valid_preserved,
                     )
@@ -301,19 +313,21 @@ class SettingsDatabaseManager:
                         "INSERT OR IGNORE INTO server_settings (server_id) VALUES (?)",
                         (server_id,),
                     )
+                version = secrets.token_hex(6)
                 connection.execute(
                     """
                     INSERT INTO daily_push_settings
-                        (server_id, source, channel_id, role_id, post_time, timezone)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                        (server_id, source, channel_id, role_id, post_time, timezone, version)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(server_id, source) DO UPDATE SET
                         channel_id = excluded.channel_id,
                         role_id = excluded.role_id,
                         post_time = excluded.post_time,
                         timezone = excluded.timezone,
+                        version = excluded.version,
                         updated_at = CURRENT_TIMESTAMP
                     """,
-                    (server_id, source, channel_id, role_id, post_time, timezone),
+                    (server_id, source, channel_id, role_id, post_time, timezone, version),
                 )
             return True
         except sqlite3.Error as exc:
@@ -331,23 +345,18 @@ class SettingsDatabaseManager:
             "timezone": row[5],
         }
 
-    @staticmethod
-    def _compute_push_version(row: tuple) -> str:
-        payload = "|".join("" if value is None else str(value) for value in row)
-        return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:8]
-
     def get_daily_push_version(self, server_id: int, source: str) -> str | None:
         validate_daily_push_source(source)
         with self._connect() as connection:
             row = connection.execute(
                 """
-                SELECT rowid, channel_id, role_id, post_time, timezone, updated_at
+                SELECT version
                 FROM daily_push_settings
                 WHERE server_id = ? AND source = ?
                 """,
                 (server_id, source),
             ).fetchone()
-        return self._compute_push_version(row) if row else None
+        return row[0] if row and row[0] else None
 
     def get_daily_push(self, server_id: int, source: str) -> dict | None:
         validate_daily_push_source(source)
@@ -408,19 +417,21 @@ class SettingsDatabaseManager:
         try:
             with self._connect() as connection:
                 connection.execute("INSERT OR IGNORE INTO server_settings (server_id) VALUES (?)", (server_id,))
+                version = secrets.token_hex(6)
                 connection.execute(
                     """
                     INSERT INTO daily_push_settings
-                        (server_id, source, channel_id, role_id, post_time, timezone)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                        (server_id, source, channel_id, role_id, post_time, timezone, version)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(server_id, source) DO UPDATE SET
                         channel_id = excluded.channel_id,
                         role_id = excluded.role_id,
                         post_time = excluded.post_time,
                         timezone = excluded.timezone,
+                        version = excluded.version,
                         updated_at = CURRENT_TIMESTAMP
                     """,
-                    (server_id, source, channel_id, role_id, post_time, timezone),
+                    (server_id, source, channel_id, role_id, post_time, timezone, version),
                 )
             return True
         except sqlite3.Error as exc:
@@ -432,21 +443,16 @@ class SettingsDatabaseManager:
         try:
             with self._connect() as connection:
                 if expected_version is not None:
-                    row = connection.execute(
-                        """
-                        SELECT rowid, channel_id, role_id, post_time, timezone, updated_at
-                        FROM daily_push_settings
-                        WHERE server_id = ? AND source = ?
-                        """,
-                        (server_id, source),
-                    ).fetchone()
-                    if row is None or self._compute_push_version(row) != expected_version:
-                        return False
-                cursor = connection.execute(
+                    cursor = connection.execute(
+                        "DELETE FROM daily_push_settings WHERE server_id = ? AND source = ? AND version = ?",
+                        (server_id, source, expected_version),
+                    )
+                    return cursor.rowcount > 0
+                connection.execute(
                     "DELETE FROM daily_push_settings WHERE server_id = ? AND source = ?",
                     (server_id, source),
                 )
-                return cursor.rowcount > 0 if expected_version is not None else True
+                return True
         except sqlite3.Error as exc:
             logger.error("Error deleting daily push: %s", exc)
             return False

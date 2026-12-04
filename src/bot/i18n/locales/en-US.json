@@ -42,7 +42,7 @@
       "role_clear_conflict": "`role` and `clear_role` cannot be used together.",
       "time_format_error": "Invalid time format. Please use HH:MM (e.g., 08:00 or 23:59).",
       "timezone_error": "Invalid timezone: {error}",
-      "first_setup_required": "You must specify the `channel` parameter for initial setup.\nExample: `/config channel:#general time:08:00 timezone:UTC+8`",
+      "first_setup_required": "You must specify the `channel` parameter for initial setup.\nExample: `/config source:{source} channel:#general time:08:00 timezone:UTC+8`",
       "settings_error": "An error occurred while saving settings. Please try again later.",
       "permission_denied": "You need the **Manage Server** permission to use this command.",
       "dm_restricted": "This command cannot be used in direct messages.",

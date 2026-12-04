@@ -1173,6 +1173,8 @@ async def get_daily_payload(
     fallback_timezone = pytz.timezone("Asia/Taipei") if not is_leetcode_source else pytz.UTC
     fallback_date = datetime.now(fallback_timezone).strftime("%Y-%m-%d")
     cache_key = (target_key, date_str or f"{_CURRENT_DAILY_PAYLOAD_KEY}:{fallback_date}")
+    request_mode = "source" if (prefer_get_daily or not is_leetcode_source) else "domain"
+    inflight_key = (cache_key, request_mode)
     cache, in_flight, lock = _get_daily_payload_state(bot)
 
     async def fetch_and_cleanup() -> dict[str, Any] | None:
@@ -1188,8 +1190,8 @@ async def get_daily_payload(
         finally:
             current_task = asyncio.current_task()
             async with lock:
-                if in_flight.get(cache_key) is current_task:
-                    in_flight.pop(cache_key, None)
+                if in_flight.get(inflight_key) is current_task:
+                    in_flight.pop(inflight_key, None)
 
     async with lock:
         now = time.monotonic()
@@ -1199,13 +1201,13 @@ async def get_daily_payload(
         if cached:
             return cached[1]
 
-        task = in_flight.get(cache_key)
+        task = in_flight.get(inflight_key)
         if task is not None and task.done():
-            in_flight.pop(cache_key, None)
+            in_flight.pop(inflight_key, None)
             task = None
         if task is None:
             task = asyncio.create_task(fetch_and_cleanup())
-            in_flight[cache_key] = task
+            in_flight[inflight_key] = task
 
     payload = await asyncio.shield(task)
 

@@ -854,7 +854,7 @@ class SlashCommandsCog(commands.Cog):
             current_push = self.bot.db.get_daily_push(server_id, selected_source)
             if not current_push and not channel:
                 await interaction.response.send_message(
-                    i18n.t("errors.config.first_setup_required", locale),
+                    i18n.t("errors.config.first_setup_required", locale, source=selected_source),
                     ephemeral=True,
                 )
                 return
@@ -902,6 +902,9 @@ class SlashCommandsCog(commands.Cog):
             await interaction.response.send_message(i18n.t("errors.config.settings_error", locale), ephemeral=True)
             return
 
+        if push_update_requested:
+            await self._reschedule_if_available(server_id, "config", selected_source)
+
         settings = self.bot.db.get_server_settings(server_id) or {}
         current_language = language or settings.get("language", "zh-TW")
         embed = self._create_config_embed(
@@ -912,8 +915,6 @@ class SlashCommandsCog(commands.Cog):
         )
         updated_msg = i18n.t("errors.config.settings_updated", locale)
         await interaction.response.send_message(content=updated_msg, embed=embed, ephemeral=True)
-        if push_update_requested:
-            await self._reschedule_if_available(server_id, "config", selected_source)
 
     @config_command.autocomplete("timezone")
     async def config_timezone_autocomplete(self, interaction: discord.Interaction, current: str):

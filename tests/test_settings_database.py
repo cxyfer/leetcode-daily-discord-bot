@@ -353,3 +353,41 @@ def test_delete_daily_push_rejects_stale_version_after_recreate(tmp_path):
     assert manager.get_daily_push(1, "sheep")["channel_id"] == 200
     assert manager.delete_daily_push(1, "sheep", expected_version=new_version) is True
     assert manager.get_daily_push(1, "sheep") is None
+
+
+def test_delete_daily_push_rejects_same_second_identical_recreate_and_upgrades_missing_version_column(tmp_path):
+    db_path = tmp_path / "same-second.sqlite"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "CREATE TABLE server_settings (server_id INTEGER PRIMARY KEY, language TEXT NOT NULL DEFAULT 'zh-TW')"
+        )
+        conn.execute(
+            """
+            CREATE TABLE daily_push_settings (
+                server_id INTEGER NOT NULL,
+                source TEXT NOT NULL CHECK (source IN ('leetcode.com', 'sheep', '0x3f')),
+                channel_id INTEGER NOT NULL,
+                role_id INTEGER,
+                post_time TEXT NOT NULL DEFAULT '00:00',
+                timezone TEXT NOT NULL DEFAULT 'UTC',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (server_id, source),
+                FOREIGN KEY (server_id) REFERENCES server_settings(server_id) ON DELETE CASCADE
+            )
+            """
+        )
+        conn.execute("INSERT INTO server_settings (server_id) VALUES (1)")
+        conn.execute("INSERT INTO daily_push_settings (server_id, source, channel_id) VALUES (1, 'sheep', 123)")
+
+    manager = SettingsDatabaseManager(db_path)
+    old_version = manager.get_daily_push_version(1, "sheep")
+    assert old_version is not None
+
+    # Delete and recreate with identical fields in the same second; SQLite may reuse rowid
+    assert manager.delete_daily_push(1, "sheep") is True
+    assert manager.set_daily_push(1, "sheep", 123) is True
+    recreated_version = manager.get_daily_push_version(1, "sheep")
+    assert recreated_version is not None and recreated_version != old_version
+    assert manager.delete_daily_push(1, "sheep", expected_version=old_version) is False
+    assert manager.get_daily_push(1, "sheep")["channel_id"] == 123

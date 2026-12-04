@@ -1,4 +1,5 @@
 import sqlite3
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -7,6 +8,7 @@ import pytest
 
 from bot.cogs import slash_commands_cog as slash_module
 from bot.cogs.slash_commands_cog import SlashCommandsCog
+from bot.i18n import I18nService
 from bot.utils.database import SettingsDatabaseManager
 from bot.utils.ui_helpers import create_settings_embed
 
@@ -239,3 +241,31 @@ async def test_config_updates_push_and_language_atomically_with_rollback(tmp_pat
     bot.reschedule_daily_challenge.assert_not_awaited()
     assert db.get_daily_push(123, "leetcode.com")["channel_id"] == 100
     assert db.get_server_settings(123)["language"] == "zh-TW"
+
+
+@pytest.mark.asyncio
+async def test_config_reschedules_before_sending_discord_response():
+    bot = _make_bot(settings={"server_id": 123, "language": "zh-TW"})
+    interaction = _make_interaction()
+    interaction.response.send_message = AsyncMock(side_effect=RuntimeError("discord response timed out"))
+
+    with pytest.raises(RuntimeError, match="discord response timed out"):
+        await _invoke_config(SlashCommandsCog(bot), interaction, source="sheep", channel=SimpleNamespace(id=555))
+
+    bot.db.set_daily_push.assert_called_once_with(123, "sheep", 555, None, "00:00", "UTC")
+    bot.reschedule_daily_challenge.assert_awaited_once_with(123, "config", source="sheep")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locale", ["zh-TW", "en-US", "zh-CN"])
+async def test_first_setup_required_message_preserves_selected_source(locale):
+    bot = _make_bot(settings={"server_id": 123, "language": locale})
+    bot.i18n = I18nService(locales_dir=Path(__file__).resolve().parents[1] / "src" / "bot" / "i18n" / "locales")
+    bot.i18n.resolve_locale = MagicMock(return_value=locale)
+    interaction = _make_interaction()
+
+    await _invoke_config(SlashCommandsCog(bot), interaction, source="sheep", post_time="08:00")
+
+    sent = interaction.response.send_message.await_args.args[0]
+    assert "source:sheep" in sent
+    assert "{source}" not in sent

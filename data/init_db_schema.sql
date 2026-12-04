@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS daily_push_settings (
     role_id INTEGER,
     post_time TEXT NOT NULL DEFAULT '00:00',
     timezone TEXT NOT NULL DEFAULT 'UTC',
+    version TEXT NOT NULL DEFAULT '',
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (server_id, source),

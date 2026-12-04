@@ -42,7 +42,7 @@
       "role_clear_conflict": "`role` 與 `clear_role` 不可同時使用。",
       "time_format_error": "時間格式錯誤，請使用 HH:MM 格式（例如 08:00 或 23:59）。",
       "timezone_error": "無效的時區：{error}",
-      "first_setup_required": "首次設定時必須指定 `channel` 參數。\n範例：`/config channel:#general time:08:00 timezone:UTC+8`",
+      "first_setup_required": "首次設定時必須指定 `channel` 參數。\n範例：`/config source:{source} channel:#general time:08:00 timezone:UTC+8`",
       "settings_error": "設定時發生錯誤，請稍後再試。",
       "permission_denied": "您需要「管理伺服器」權限才能使用此指令。",
       "dm_restricted": "此指令不能在私訊中使用。",

@@ -21,6 +21,7 @@ LEGACY_COLUMN_ALIASES = {
     "llm_inspire_results": {"source": "domain"},
 }
 LEGACY_DEFAULT_VALUES = {
+    "daily_push_settings": {"version": ""},
     "llm_translate_results": {"locale": "zh-TW"},
     "llm_inspire_results": {"locale": "zh-TW"},
 }
@@ -171,7 +172,7 @@ def copy_legacy_daily_push_settings(conn: sqlite3.Connection) -> bool:
     conn.execute(
         f"""
         INSERT OR IGNORE INTO main.daily_push_settings
-            (server_id, source, channel_id, role_id, post_time, timezone, created_at, updated_at)
+            (server_id, source, channel_id, role_id, post_time, timezone, version, created_at, updated_at)
         SELECT
             server_id,
             'leetcode.com',
@@ -179,6 +180,7 @@ def copy_legacy_daily_push_settings(conn: sqlite3.Connection) -> bool:
             role_id,
             COALESCE(post_time, '00:00'),
             COALESCE(timezone, 'UTC'),
+            lower(hex(randomblob(6))),
             {created_at_col},
             {updated_at_col}
         FROM old.server_settings
