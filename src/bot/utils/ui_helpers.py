@@ -330,8 +330,18 @@ def _build_problem_custom_id(source: Any, problem_id: Any, action: str) -> str:
 
 
 def is_embed_within_limits(embed: discord.Embed) -> bool:
-    """Check whether an embed fits within Discord total and field value length limits."""
-    return len(embed) <= MAX_EMBED_LENGTH and all(len(field.value or "") <= MAX_FIELD_LENGTH for field in embed.fields)
+    """Check whether an embed fits within Discord total and per-element length limits."""
+    footer_text = (embed.footer.text if embed.footer else None) or ""
+    author_name = (embed.author.name if embed.author else None) or ""
+    return (
+        len(embed) <= MAX_EMBED_LENGTH
+        and len(embed.title or "") <= 256
+        and len(embed.description or "") <= 4096
+        and len(embed.fields) <= 25
+        and len(footer_text) <= 2048
+        and len(author_name) <= 256
+        and all(len(field.name or "") <= 256 and len(field.value or "") <= MAX_FIELD_LENGTH for field in embed.fields)
+    )
 
 
 def _can_create_problem_detail_view(

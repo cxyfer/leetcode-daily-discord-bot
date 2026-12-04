@@ -338,6 +338,28 @@ async def test_daily_extra_rejects_oversized_single_problem_embed(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_daily_extra_rejects_single_problem_with_overlong_title():
+    bot = _make_bot("en-US")
+    problem = _make_cf_problem("1985D", title="T" * 260)
+    bot.api.get_daily_by_source.return_value = {
+        "date": "2026-06-05",
+        "source": "sheep",
+        "problems": [problem],
+    }
+    cog = SlashCommandsCog(bot)
+    interaction = _make_interaction()
+
+    await cog.daily_extra_command.callback(cog, interaction, source="sheep", date="2026-06-05", public=False)
+
+    interaction.followup.send.assert_awaited_once()
+    args, kwargs = interaction.followup.send.await_args
+    assert "exceeds Discord embed length limits" in args[0]
+    assert kwargs["ephemeral"] is True
+    assert "embed" not in kwargs
+    assert "view" not in kwargs
+
+
+@pytest.mark.asyncio
 async def test_daily_extra_public_overview_button_detail_is_ephemeral_and_does_not_edit_original():
     bot = _make_bot("en-US")
     problems = [_make_cf_problem("1985A", title="Word"), _make_cf_problem("1985D", title="Circle")]

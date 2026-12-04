@@ -547,3 +547,26 @@ async def test_get_daily_payload_distinguishes_empty_200_from_404_for_additional
         "daily_source": "sheep",
     }
     assert not_found_payload is None
+
+
+def test_is_embed_within_limits_enforces_individual_discord_limits():
+    assert is_embed_within_limits(discord.Embed(title="T" * 256, description="D" * 100)) is True
+    assert is_embed_within_limits(discord.Embed(title="T" * 257)) is False
+    assert is_embed_within_limits(discord.Embed(title="Ok", description="D" * 4097)) is False
+
+    overlong_field_name = discord.Embed(title="Ok")
+    overlong_field_name.add_field(name="N" * 257, value="ok")
+    assert is_embed_within_limits(overlong_field_name) is False
+
+    too_many_fields = discord.Embed(title="Ok")
+    for i in range(26):
+        too_many_fields.add_field(name=f"F{i}", value="v")
+    assert is_embed_within_limits(too_many_fields) is False
+
+    overlong_footer = discord.Embed(title="Ok")
+    overlong_footer.set_footer(text="F" * 2049)
+    assert is_embed_within_limits(overlong_footer) is False
+
+    overlong_author = discord.Embed(title="Ok")
+    overlong_author.set_author(name="A" * 257)
+    assert is_embed_within_limits(overlong_author) is False
